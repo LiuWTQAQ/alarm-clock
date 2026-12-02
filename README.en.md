@@ -5,83 +5,33 @@
 > BSc Final Year Project · SWJTU-Leeds Joint School · 2026–2027
 > 基于 ESP32-S3 的云端互联智能闹钟与本地控制网关
 
-In one sentence: **a desktop alarm clock you configure from your phone, that still rings when the internet is down, and doubles as an infrared / lighting gateway for the room.**
+The project integrates a smart alarm clock and a room-control gateway on an ESP32-S3, with a hardware budget of **CNY 300**. Users configure alarms from a mobile H5 client. The design aims to ring locally during network outages, switch a 12 V lamp through a relay, and control an air conditioner over infrared.
 
----
+**Current status**: the display UI, NVS alarm storage, H5 editor and cloud MQTT prototype are in place. Weather requests and MQTT I/O run in background tasks, and the firmware builds successfully. Due-time ringing, revision reconciliation and hardware fault testing are pending.
 
-## Display and Typography
+## Scoping objectives and progress
 
-- Typeface: STHeiti Medium, converted offline into a C bitmap font with **4 bits per pixel coverage**. The renderer alpha-blends each pixel against the background colour, so edges are smoothly graded instead of jagged (true anti-aliasing).
-- Three sizes — `cn28 / cn18 / cn15` — cover all Chinese UI strings; `cn64` contains only digits and the colon and is used for the clock.
-- The clock renders into a 254×56 diff sprite whose width is measured from the actual glyph advance, so large type is never clipped; only columns whose pixels changed are pushed to the panel.
-
-## Pages and Interaction
-
-The screen has several pages; the main master–detail flows are:
-
-```
-Home ──tap weather card──▶ Weather detail ──tap blank/back──▶ Home
-  ├──tap alarm card──▶ Alarm list ──tap a row──▶ Edit ──save/delete──▶ List
-  └──tap AC/lamp──▶ Smart home ──tap a card to toggle──▶ Smart home
-```
-
-| Page | Content | Touch hot zones (`ui::tap` coordinates) |
-|------|---------|------------------------------------------|
-| Home | Date, clock, weather card, next alarm, AC/lamp entries | Weather (8,90,150×74), alarm (166,90,146×74), AC (8,170,148×34), lamp (164,170,148×34) |
-| Weather detail | Current conditions, feels-like, humidity, 3-day high/low | Back (0,0,60×26), anywhere below y>210 |
-| Alarm list | Up to 5 alarms: time / repeat / toggle; tap a row to edit | Row (8,32+i×30,304×28), toggle (250,32+i×30,54×22), add (8,208) |
-| Edit | Hour/minute +/−, repeat, enable, delete, save | Four stepper keys (8+i×80,96,72×30) etc. |
-| Smart home | AC and lamp cards, tap to toggle | Card 1 (8,40,304×74), card 2 (8,122,304×74) |
-
-Before the touch panel is fitted, single characters typed into the serial console simulate taps (`debugKeys()` in `main.cpp`):
-
-```
-w  home → weather detail    a  home → alarm list    e  list → edit first alarm
-c  home → smart home        b  go back
-```
-
-Once the XPT2046 is installed, pass the converted screen coordinates to `ui::tap(x, y)`; no page logic needs to change.
-
-## 1. Introduction
-
-Conventional alarm clocks can only be set with the buttons on the device, and smart speakers depend on the cloud — they stop working the moment the network does.
-This project uses an ESP32-S3 to build an alarm clock that is **configured in the cloud and executes locally**:
-
-- a mobile H5 page to add, edit and delete alarms with weekly repeat rules remotely;
-- the schedule lives in both the cloud and the device's NVS, so **it still rings offline**;
-- one button on top handles cancel / snooze / night light;
-- onboard IR transmitter and a 433 MHz relay turn the clock into a local controller and gateway for the room;
-- a 2.4" colour display shows time and weather, and the speaker supports custom ringtones with a gradual volume ramp.
-
-## 2. Features
-
-| Module | Function | Status |
+| Objective | Acceptance target | Current status |
 |---|---|---|
-| Remote alarms | Create / edit / delete in the cloud, weekly repeat (including workdays), public-holiday skipping | ✅ Done |
-| Local alarms | Persisted in NVS, ring offline, restored on boot, synced automatically with cloud edits | ✅ Done |
-| Display | Time, date, weather, air quality, next alarm, Wi-Fi name, world clock, day/night map | ✅ Done |
-| Web app | Responsive H5 (two columns on desktop, single column on mobile), login, iOS-style alarm editor, settings applied instantly | ✅ Done |
-| Lighting | Relay switches a 12 V LED lamp on/off, state reported back | ✅ Done |
-| Cloud | Tencent Cloud lightweight server: REST + MQTT + login + voice intents | ✅ Done |
-| Weather proxy | Cloud merges weather and air quality, caches by coordinates for 30 min, device fetches once; falls back to direct access when the cloud is unavailable | ✅ Done |
-| Button | Single click cancel / double click night light / long press snooze (pins defined, state machine pending) | ⏳ In progress |
-| Audio | WAV ringtone, volume ramps 20% → 100% over 30 s | ⏳ Not started |
-| Infrared | Learn and replay air-conditioner remote codes (Coolix / Gree) | ⏳ Not started |
-| Voice | Button-recorded audio → Tencent Cloud ASR → intent → MQTT command (cloud and simulator only) | ⏳ In progress |
-| Device shadow | `desired / reported / version`, reconnect converges via delta; the page only writes desired, the device only writes reported | 📋 Planned |
-| Scheduling semantics | Day rollover / time zones / missed-alarm replay within 60 s / SNTP drift compensation | 📋 Planned |
-| OTA update | A/B partitions, self-test confirmation on first boot, automatic rollback on failure | 📋 Planned |
+| A · Fault behaviour | By week 22, run a 24-hour network outage and a power-failure test covering the client, cloud and device | Firmware distinguishes Wi-Fi loss while powered from an offline cold boot. Fault testing is pending |
+| B · Hardware and cost | By week 8, build the ESP32-S3, display, audio, button, infrared, relay and power platform within CNY 300 | Display and relay-control code are in place. Audio, button and infrared integration and actual cost verification are pending |
+| C · Local alarms and sync | By week 16, mirror the schedule in NVS, reconcile revisions and verify recovery from repeated power cuts over seven consecutive days | NVS storage and the next-alarm preview are implemented. Due-time triggering, sound output and reconnect reconciliation are pending |
+| D · Cloud and H5 | Deploy on a 2 GB server with a mobile H5 client by week 19. By week 26, verify p95 command latency below 2 seconds over a mobile network and at least 99% availability over seven days | Nginx configuration, FastAPI, SQLite, a Mosquitto setup script and the H5 client are in the repository. Public MQTT TLS and performance validation are pending |
+| E · Air-conditioner infrared | By week 26, use an open-source IR library to control mode, temperature, fan speed and swing on at least three of four lab brands | Commands and UI state are in place. Physical IR transmission and model-specific validation are pending |
+| F · System evaluation | By week 30, measure latency, timekeeping error, network-loss behaviour, gesture recognition, IR range, relay endurance and standby power | Network and power-loss checks are documented. Measurements and the evaluation report are pending |
 
-## 3. Architecture
+Availability is the share of minute-spaced test commands acknowledged by the device within 10 seconds. Deliverables include a physical prototype, schematics, wiring diagrams and a bill of materials, firmware with build and test instructions, the backend and H5 client, an evaluation data set and report, the dissertation and a demonstration video.
+
+## Architecture
 
 ```
-Mobile H5 ──HTTPS/REST──> Nginx ──> FastAPI ──> MySQL
+Mobile H5 ──HTTPS/REST──> Nginx ──> FastAPI ──> SQLite
                                      │
-                                     └──MQTT(TLS 8883)──> EMQX
+                                     └──MQTT (priv. LAN)──> Mosquitto
                                                            │
                                                ┌───────────┴───────────┐
                                                │      ESP32-S3         │
-                                               │  net / core / ui / bsp │
+                                               │  net / core / ui       │
                                                └───────────┬───────────┘
                                                            │
                          ┌──────────┬──────────┬───────────┼──────────┬──────────┐
@@ -90,11 +40,13 @@ Mobile H5 ──HTTPS/REST──> Nginx ──> FastAPI ──> MySQL
 
 Design principles:
 
-1. **Two data sources**: the cloud owns configuration, the device owns execution; every downstream MQTT message carries a version and the device converges on it.
-2. **Offline first**: alarm evaluation happens entirely on the device. The network only synchronises; it never participates in real-time triggering.
+1. The cloud stores the schedule and sends a complete copy to device NVS. The payload carries a revision field. Reconciliation after reconnect is pending.
+2. Weather HTTP and MQTT run in worker tasks. Queues hand off data to the main loop, which owns the clock display, alarm data, UI and peripherals.
 3. **Single source of truth**: pins live in `include/pins.h`, the protocol in `docs/protocol.md`, wiring in `docs/hardware.md`.
 
-## 4. Bill of Materials
+## Bill of Materials
+
+The estimated total below is CNY 273. Actual cost will be checked against purchase and assembly records. The relay demonstration uses a 12 V LED lamp.
 
 | Item | Model / spec | Qty | Price (CNY) | Purpose |
 |---|---|---|---|---|
@@ -116,7 +68,7 @@ Design principles:
 | Function | GPIO | Notes |
 |---|---|---|
 | TFT CS / DC / RST | 10 / 8 / 9 | SPI |
-| TFT MOSI / SCK / MISO | 11 / 12 / 13 | 40 MHz |
+| TFT MOSI / SCK / MISO | 11 / 12 / 13 | 27 MHz |
 | TFT backlight | 7 | Via S8050, or tied to 3.3 V |
 | Top button | 1 | Internal pull-up, active low |
 | IR receive / transmit | 2 / 21 | Transmit via S8050 |
@@ -125,54 +77,47 @@ Design principles:
 
 > Reserved / forbidden: GPIO 26–37 (flash/PSRAM), 0/3/45/46 (strapping), 19/20 (USB), 43/44 (UART).
 
-## 5. Repository Layout
+## Repository Layout
 
 ```
 alarm-clock/
 ├── README.md                     # Chinese README
 ├── README.en.md                  # this file
 ├── .gitignore
-├── .github/workflows/build.yml   # runs pio run on every push
 │
 ├── docs/                         # documentation and thesis material
-│   ├── scoping_en.docx           # project scoping report (EN) ✅
-│   ├── scoping_cn.docx           # project scoping report (ZH) ✅
 │   ├── protocol.md               # MQTT topics and JSON fields (single source)
 │   ├── hardware.md               # wiring tables, power budget, photos
-│   ├── figures/                  # architecture, state machines, Gantt
 │   └── notes/                    # weekly notes, reused when writing the thesis
 │
-├── firmware/                     # PlatformIO project ✅
+├── firmware/                     # PlatformIO project
 │   ├── platformio.ini
 │   ├── boards/                   # custom N16R8 board definition
 │   ├── include/
 │   │   ├── pins.h                # single source for pin numbers
 │   │   ├── config.h              # constants and defaults
-│   │   ├── secrets.h             # Wi-Fi / MQTT credentials (git-ignored)
-│   │   └── app_state.h           # state shared across tasks
+│   │   └── secrets.example.h     # template for local connection settings
 │   ├── src/
-│   │   ├── main.cpp              # init order + task creation
-│   │   ├── bsp/                  # drivers: tft / button / audio / ir / relay
-│   │   ├── core/                 # business logic: alarms / settings / clock
-│   │   ├── net/                  # connectivity: wifi / mqtt / ota
+│   │   ├── main.cpp              # setup, main loop and UI updates
+│   │   ├── core/                 # alarm storage, holidays and settings
+│   │   ├── net/                  # Wi-Fi, MQTT, weather and configuration
 │   │   └── ui/                   # presentation: pages / widgets
-│   ├── data/                     # LittleFS: ringtones, icons, fonts
 │   ├── lib/                      # reusable libraries written for this project
-│   └── test/                     # unit tests for pure logic (alarm engine)
+│   └── test/                     # test directory, currently documentation only
 │
-├── server/                       # Tencent Cloud backend ✅
+├── server/                       # Tencent Cloud backend
 │   ├── app.py                    # FastAPI: devices, alarms, auth, weather proxy
 │   ├── asr.py                    # Tencent Cloud ASR client
 │   ├── intent.py                 # rule-based intent parser
 │   └── ...
 │
-├── web/                          # mobile H5 ✅
+├── web/                          # mobile H5
 │   ├── index.html
 │   ├── login.html
 │   ├── app.js
 │   └── style.css
 │
-└── deploy/                       # server deployment ✅
+└── deploy/                       # server deployment
     ├── alarm.service             # systemd unit (uvicorn on 127.0.0.1:8001)
     ├── deploy.sh                 # release + symlink + health check + rollback
     ├── install_mosquitto.sh      # broker, password file, listener
@@ -180,85 +125,47 @@ alarm-clock/
     └── nginx-alarm.conf          # BT panel reverse-proxy snippet
 ```
 
-**Dependencies flow one way only**: `main → ui / net / core → bsp`. Nothing under `bsp/` may include an upper-layer header.
+The main loop owns the display, relay and alarm data. Queues transfer weather results and MQTT messages across tasks.
 
-## 6. Getting Started
+## Getting Started
 
-### Requirements
+Use PlatformIO Core or the VS Code PlatformIO extension. The first build downloads the board toolchain and libraries.
 
-- VS Code + PlatformIO IDE (or PlatformIO Core ≥ 6.2)
-- Python 3.10+ (bundled with PlatformIO)
-- In mainland China a proxy is required; this machine uses **HTTP proxy 127.0.0.1:7897**
-
-```bash
-export HTTPS_PROXY=http://127.0.0.1:7897
-export HTTP_PROXY=http://127.0.0.1:7897
-```
-
-### Build and flash
-
-```bash
+```sh
 cd firmware
-pio run                    # build
-pio run -t upload          # flash (hold BOOT if it cannot connect)
-pio device monitor         # serial console, 115200
+cp include/secrets.example.h include/secrets.h
+pio run
+pio run -t upload
+pio device monitor
 ```
 
-The first build downloads the toolchain (~300 MB) and the Arduino framework (~250 MB) and takes 5–10 minutes.
+Skip the copy if `secrets.h` already exists. Enter the 2.4 GHz Wi-Fi settings. MQTT defaults to disabled. To test MQTT, enter a Mosquitto address on a trusted private network. The firmware currently uses plaintext MQTT. See the [deployment notes](deploy/README.md#七端口).
 
-### Configuration
+PlatformIO automatically detects a serial port. When several devices are connected, use `pio device list`, then specify a port with `pio run -t upload --upload-port <port>` or `pio device monitor --port <port>`. The monitor runs at 115200 baud. Hold BOOT and retry if the board fails to enter upload mode.
 
-```bash
-cp include/secrets.example.h include/secrets.h   # Wi-Fi / MQTT credentials
-```
+The project uses `espressif32@6.5.0`, the custom `esp32-s3-n16r8` board definition and `partitions.csv`.
 
-Key entries in `platformio.ini`:
+### Network and power-loss checks
 
-```ini
-platform = espressif32@6.13.0
-board = esp32-s3-n16r8
-framework = arduino
-board_build.partitions = partitions.csv
-```
-
-## 7. Protocol (Summary)
-
-Topic prefix `alarm/<device_id>/`, QoS 1, TLS 8883, last-will topic `state`.
-
-| Topic | Direction | Purpose |
+| Scenario | Expected firmware behaviour | Hardware check |
 |---|---|---|
-| `cmd` | cloud → device | Alarm CRUD, lamp, air conditioner, time sync |
-| `state` | device → cloud (retained) | Alarm table, lamp state, online status |
-| `event` | device → cloud | Ringing, button presses, errors |
-| `ack` | device → cloud | Command result, keyed by command id |
+| Wi-Fi is lost after time sync and power stays on | The device clock keeps running and the next-alarm preview remains available | Disable Wi-Fi and record the clock error after 24 hours |
+| Wi-Fi stays up while the weather proxy or broker is unresponsive | The clock and local pages remain responsive while weather or remote control is unavailable | Make each endpoint unresponsive in turn and watch the clock and local navigation |
+| Cold boot without Wi-Fi after full power removal | NVS can supply the saved schedule. The clock and preview show placeholders until time is valid. A reachable MQTT broker can receive `time_valid: false` | Save an alarm, remove power, and reboot without Wi-Fi. Check the placeholders and alarm list, then restore Wi-Fi and check time sync |
+| On-time ringing after an offline cold boot | Requires a time source that survives full power loss and local ringing logic | Fit a battery-backed RTC before testing an offline restart and scheduled ringing |
 
-```json
-{
-  "id": "c-8f3a1",
-  "op": "alarm.set",
-  "ts": 1793000000,
-  "alarm": { "h": 7, "m": 30, "mask": 31, "on": true, "label": "Wake up" }
-}
-```
+## Protocol
 
-`mask` is 7 bits wide; bit 0 = Monday.
+The web client uses HTTPS/REST and the device prototype uses MQTT within a trusted private network. Topics use the prefix `alarm/<device_id>/`, followed by `cmd`, `ack`, `state` or `online`. The server sends a complete schedule with `alarm.sync`. See the [protocol notes](docs/protocol.md) for message fields and planned behaviour.
 
-## 8. Roadmap
+## Next steps
 
-| Phase | Content | Status |
-|---|---|---|
-| P0 | Toolchain, project skeleton, Git | ✅ Done |
-| P1 | ILI9341 bring-up and self-test | ✅ Done |
-| P2 | Button debounce and gesture state machine | ⏳ In progress (pins defined) |
-| P3 | MAX98357A audio and volume ramp | Not started |
-| P4 | IR learning and AC code replay | Not started |
-| P5 | Relay and 12 V lamp | ✅ Done |
-| P6 | SNTP, alarm engine, NVS | ✅ Done |
-| P7 | Cloud REST + MQTT + H5 | ✅ Done |
-| P8 | Integration, offline testing, enclosure | ⏳ In progress |
-| P9 | Device shadow (desired/reported/version + delta convergence) | 📋 Planned |
-| P10 | Scheduling semantics (day rollover, missed-alarm replay, drift) | 📋 Planned |
-| P11 | OTA update and rollback (A/B partitions + self-test confirmation) | 📋 Planned |
+1. Trigger a fixed ringtone when an alarm is due, stop it with one button press, and measure when it actually sounds with the network disconnected.
+2. Acknowledge NVS writes and reconcile revisions on reconnect. Test offline edits, stale reports, deletion and power-loss recovery.
+3. Verify mode, temperature, fan speed and swing on one air conditioner, then extend coverage to the target number of brands.
+4. Collect mobile-network latency, seven-day availability and the remaining evaluation data for the dissertation.
+
+Voice and OTA are optional follow-on features. The current voice prototype covers the backend and simulator. On-device recording is pending.
 
 ## Two remotes
 
@@ -275,7 +182,7 @@ git add -A && git commit -m "..." && git sync   # pushes to both remotes
 
 `git sync` is a repository-local alias (push origin, then push gitee); the nightly auto-commit script pushes to both as well.
 
-## 9. Conventions
+## Conventions
 
 - **Commits**: one logical change per commit, message `feat/fix/docs/chore(scope): description`; tag milestones (`v0.2-display`).
 - **Branches**: `main` always compiles; feature work in `feat/xxx`, self-tested before merge.
@@ -283,10 +190,10 @@ git add -A && git commit -m "..." && git sync   # pushes to both remotes
 - **Dependencies**: after adding a `lib_deps` entry run `PlatformIO: Rebuild IntelliSense Index`.
 - **Secrets**: `secrets.h` and `.env` never enter the repository.
 
-## 10. FAQ
+## FAQ
 
 **Q1 White or garbled screen?**
-Check that CS/DC/RST are not swapped, then lower `SPI_FREQUENCY` from 40 MHz to 20 MHz.
+Check that CS/DC/RST are not swapped, then lower `SPI_FREQUENCY` from 27 MHz to 20 MHz.
 
 **Q2 `#include <Arduino.h>` is underlined in VS Code but `pio run` succeeds?**
 IntelliSense is stale: run `PlatformIO: Rebuild IntelliSense Index` from the command palette, then `Developer: Reload Window` if it persists.
@@ -297,12 +204,10 @@ Check the proxy port (7897 here) and export it in the same terminal; `pio run -v
 **Q4 The board is detected as N8 without PSRAM?**
 PlatformIO's built-in board definition defaults to N8. This project ships `boards/esp32-s3-n16r8.json` (16 MB flash, `qio_opi` PSRAM), so `board = esp32-s3-n16r8` is the correct setting.
 
-## 11. Documentation Index
+## Documentation Index
 
 | Document | Description |
 |---|---|
-| `docs/scoping_cn.docx` | Project scoping report (Chinese) |
-| `docs/scoping_en.docx` | Project scoping report (English) |
 | `docs/protocol.md` | MQTT and REST contract |
 | `docs/hardware.md` | Wiring tables and power budget |
 
@@ -329,8 +234,8 @@ The page offers two things:
 Constraints: JPEG only (there is no PNG decoder on the ESP32); 320×240 or a multiple of it works best.
 The image is downscaled to fit and dimmed by 50% so the clock and labels stay readable.
 
-Relevant source: `src/core/settings.cpp` (city table + NVS), `src/net/webcfg.cpp` (HTTP server and upload),
-and `drawBgImg()` in `src/ui/ui.cpp` (TJpg_Decoder + dimming + push).
+Relevant source: `firmware/src/core/settings.cpp` (city table + NVS), `firmware/src/net/webcfg.cpp` (HTTP server and upload),
+and `drawBgImg()` in `firmware/src/ui/ui.cpp` (TJpg_Decoder + dimming + push).
 
 ## Partition Table
 
@@ -354,7 +259,7 @@ and break apart once binarised, whereas STHeiti Medium keeps an even stroke weig
 | Smart home | tap Home tile | Two large cards: air conditioner (IR) and lamp (relay), tap to toggle |
 | Settings | tap Settings tile | 12/24-hour clock, language (Chinese/English), last weather update time |
 
-Interaction is implemented with touch coordinates via `ui::tap(x, y)`. Without a touch panel, single serial characters simulate taps:
+Interaction is implemented with touch coordinates via `ui::tap(x, y)`. Single serial characters simulate taps. Physical touch input still needs to be wired into the firmware:
 
 | Key | Action |
 |-----|--------|

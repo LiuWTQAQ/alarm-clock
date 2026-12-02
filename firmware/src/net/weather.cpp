@@ -6,6 +6,8 @@
 #include <ArduinoJson.h>
 #include "config.h"
 #include "settings.h"
+#include <freertos/queue.h>
+#include <freertos/task.h>
 
 namespace weather {
 namespace {
@@ -24,45 +26,44 @@ const Entry kMap[] = {
   {95, "雷雨"}, {96, "雷雨"},  {99, "雷雨"},
 };
 
-int      s_temp  = -1;
-unsigned long s_lastUpdate = 0;
-int      s_app   = -1;
-int      s_hum   = -1;
-int      s_dayCode[3] = {-1, -1, -1};
-int      s_dayMax[3]  = {-999, -999, -999};
-int      s_dayMin[3]  = {-999, -999, -999};
-int      s_code  = -1;
-const char* s_cond = "获取中";
-int      s_aqi   = -1;
-int      s_pm25  = -1;
-int      s_pm10  = -1;
-bool     s_valid = false;
-uint32_t s_next  = 0;
+struct Weather {
+  int temp = -99;
+  int apparent = -99;
+  int humidity = -1;
+  int codes[3] = {-1, -1, -1};
+  int highs[3] = {-999, -999, -999};
+  int lows[3] = {-999, -999, -999};
+  int code = -1;
+  int aqi = -1;
+  int pm25 = -1;
+  int pm10 = -1;
+};
 
-float jsonNumber(const String& body, const char* key, int from) {
-  int i = body.indexOf(key, from);
-  if (i < 0) return NAN;
-  i = body.indexOf(':', i);
-  if (i < 0) return NAN;
-  return body.substring(i + 1).toFloat();
-}
+struct Request {
+  float lat;
+  float lon;
+  uint32_t generation;
+};
+
+struct Result {
+  Weather data;
+  uint32_t generation;
+  bool forecastOk;
+};
+
+Weather s_weather;
+QueueHandle_t s_requests = nullptr;
+QueueHandle_t s_results = nullptr;
+uint32_t s_generation = 0;
+uint32_t s_next = 0;
+unsigned long s_lastUpdate = 0;
+bool s_pending = false;
 
 const char* codeToText(int code) {
   for (const Entry& e : kMap)
     if (e.code == code) return e.text;
   return "多云";
 }
-
-// haze and dust are not WMO codes: derive them from particulate readings
-void applyCond() {
-  if (s_code < 0) { s_cond = "获取中"; return; }
-  bool clearSky = (s_code <= 3);
-  if (clearSky && s_pm10 > 300)      { s_cond = "沙尘"; return; }
-  if (clearSky && s_pm25 > 75)       { s_cond = "霾";   return; }
-  s_cond = codeToText(s_code);
-}
-
-bool fetchAqi();
 
 bool httpGetJson(const char* url, JsonDocument& doc) {
   WiFiClientSecure client;
@@ -83,32 +84,32 @@ bool httpGetJson(const char* url, JsonDocument& doc) {
   return true;
 }
 
-bool fetchWeather() {
+bool fetchWeather(const Request& req, Weather& data) {
   char url[320];
   JsonDocument doc;
 
   // 首选云端代理：一次请求拿到天气 + 空气质量，云端按坐标缓存 30 分钟
   snprintf(url, sizeof(url), CLOUD_BASE "/api/weather?lat=%.4f&lon=%.4f",
-           (double)settings::lat(), (double)settings::lon());
+           (double)req.lat, (double)req.lon);
   if (!httpGetJson(url, doc)) {
-    // 云端不可用时退回直连，保证断网/服务器故障时天气还能用
+    // 云端不可用时退回直连，设备仍有互联网连接时可绕过代理
     Serial.println("[wx] cloud failed, direct");
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
              "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code"
              "&daily=weather_code,temperature_2m_max,temperature_2m_min"
              "&forecast_days=4&timezone=Asia%%2FShanghai",
-             (double)settings::lat(), (double)settings::lon());
+             (double)req.lat, (double)req.lon);
     if (!httpGetJson(url, doc)) return false;
   }
 
   JsonObject cur = doc["current"];
   if (cur.isNull()) { Serial.println("[wx] no current block"); return false; }
 
-  s_temp = (int)lroundf(cur["temperature_2m"] | -99.0f);
-  s_app  = (int)lroundf(cur["apparent_temperature"] | -99.0f);
-  s_hum  = (int)(cur["relative_humidity_2m"] | -1);
-  s_code = (int)(cur["weather_code"] | -1);
+  data.temp = (int)lroundf(cur["temperature_2m"] | -99.0f);
+  data.apparent  = (int)lroundf(cur["apparent_temperature"] | -99.0f);
+  data.humidity  = (int)(cur["relative_humidity_2m"] | -1);
+  data.code = (int)(cur["weather_code"] | -1);
 
   JsonArray dcode = doc["daily"]["weather_code"];
   JsonArray dmax  = doc["daily"]["temperature_2m_max"];
@@ -116,104 +117,119 @@ bool fetchWeather() {
   for (int i = 0; i < 3; i++) {
     int k = i + 1;                       // 0 is today, we want the next three
     if (k >= (int)dcode.size()) break;
-    s_dayCode[i] = dcode[k] | -1;
-    s_dayMax[i]  = (int)lroundf(dmax[k] | -999.0f);
-    s_dayMin[i]  = (int)lroundf(dmin[k] | -999.0f);
+    data.codes[i] = dcode[k] | -1;
+    data.highs[i]  = (int)lroundf(dmax[k] | -999.0f);
+    data.lows[i]  = (int)lroundf(dmin[k] | -999.0f);
   }
 
   // 云端把空气质量合并在同一个响应里；直连时没有 air 字段，回退到单独请求
   JsonObject air = doc["air"];
   if (!air.isNull()) {
-    float a = air["us_aqi"] | -1.0f;
+    float a = air["udata.aqi"] | -1.0f;
     if (a >= 0) {
-      s_aqi  = (int)lroundf(a);
-      s_pm25 = (int)lroundf(air["pm2_5"] | -1.0f);
-      s_pm10 = (int)lroundf(air["pm10"] | -1.0f);
+      data.aqi  = (int)lroundf(a);
+      data.pm25 = (int)lroundf(air["pm2_5"] | -1.0f);
+      data.pm10 = (int)lroundf(air["pm10"] | -1.0f);
     }
-  } else {
-    fetchAqi();
   }
   return true;
 }
 
-bool fetchAqi() {
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-
+void fetchAqi(const Request& req, Weather& data) {
   char url[260];
   snprintf(url, sizeof(url),
            "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f"
-           "&current=us_aqi,pm2_5,pm10&timezone=Asia%%2FShanghai",
-           (double)settings::lat(), (double)settings::lon());
+           "&current=us_weather.aqi,pm2_5,pm10&timezone=Asia%%2FShanghai",
+           (double)req.lat, (double)req.lon);
+  JsonDocument doc;
+  if (!httpGetJson(url, doc)) return;
+  JsonObject air = doc["current"];
+  float aqi = air["us_weather.aqi"] | -1.0f;
+  if (aqi < 0) return;
+  data.aqi = (int)lroundf(aqi);
+  data.pm25 = (int)lroundf(air["pm2_5"] | -1.0f);
+  data.pm10 = (int)lroundf(air["pm10"] | -1.0f);
+}
 
-  if (!http.begin(client, url)) { Serial.println("[aqi] begin failed"); return false; }
-  http.setTimeout(8000);
-  int httpCode = http.GET();
-  if (httpCode != 200) {
-    Serial.printf("[aqi] http %d\n", httpCode);
-    http.end();
-    return false;
+void worker(void*) {
+  Request request;
+  for (;;) {
+    if (xQueueReceive(s_requests, &request, portMAX_DELAY) != pdPASS) continue;
+    Result result{};
+    result.generation = request.generation;
+    result.forecastOk = fetchWeather(request, result.data);
+    if (result.data.aqi < 0 && WiFi.status() == WL_CONNECTED) fetchAqi(request, result.data);
+    xQueueOverwrite(s_results, &result);
   }
-  String body = http.getString();
-  http.end();
-
-  int cur = body.indexOf("\"current\":");
-  if (cur < 0) { Serial.println("[aqi] no current block"); return false; }
-
-  float a  = jsonNumber(body, "\"us_aqi\"", cur);
-  float p2 = jsonNumber(body, "\"pm2_5\"", cur);
-  float p10 = jsonNumber(body, "\"pm10\"", cur);
-  if (isnan(a)) { Serial.println("[aqi] parse failed"); return false; }
-
-  s_aqi  = (int)lroundf(a);
-  s_pm25 = isnan(p2) ? -1 : (int)lroundf(p2);
-  s_pm10 = isnan(p10) ? -1 : (int)lroundf(p10);
-  return true;
 }
 
 }  // namespace
 
-void begin() { s_next = millis() + 2000; }
+void begin() {
+  s_requests = xQueueCreate(1, sizeof(Request));
+  s_results = xQueueCreate(1, sizeof(Result));
+  if (!s_requests || !s_results || xTaskCreate(worker, "weather", 8192, nullptr, 1, nullptr) != pdPASS) {
+    if (s_requests) vQueueDelete(s_requests);
+    if (s_results) vQueueDelete(s_results);
+    s_requests = s_results = nullptr;
+    Serial.println("[wx] worker unavailable");
+    return;
+  }
+  s_next = millis() + 2000;
+}
 
 void restart() {
-  s_valid = false;
-  s_app = -1;
-  s_hum = -1;
-  s_aqi   = -1;
-  s_next  = millis() + 500;
-  Serial.println("[wx] restart for new city");
+  ++s_generation;
+  s_weather = Weather{};
+  s_lastUpdate = 0;
+  s_next = millis() + 500;
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) { s_next = millis() + 3000; return; }
-  if ((int32_t)(millis() - s_next) < 0) return;
-
-  bool okWx  = fetchWeather();
-  bool okAqi = (s_aqi >= 0);          // 云端代理会在同一次响应里带上空气质量
-  if (!okAqi) okAqi = fetchAqi();
-  bool ok    = okWx || okAqi;
-
-  if (okWx) {
-    applyCond();
-    s_valid = true;
-  s_lastUpdate = millis();
+  if (!s_requests) return;
+  Result result;
+  if (xQueueReceive(s_results, &result, 0) == pdPASS) {
+    s_pending = false;
+    if (result.generation == s_generation) {
+      if (result.forecastOk) {
+        s_weather.temp = result.data.temp;
+        s_weather.apparent = result.data.apparent;
+        s_weather.humidity = result.data.humidity;
+        s_weather.code = result.data.code;
+        for (int i = 0; i < 3; ++i) {
+          s_weather.codes[i] = result.data.codes[i];
+          s_weather.highs[i] = result.data.highs[i];
+          s_weather.lows[i] = result.data.lows[i];
+        }
+        s_lastUpdate = millis();
+      }
+      if (result.data.aqi >= 0) {
+        s_weather.aqi = result.data.aqi;
+        s_weather.pm25 = result.data.pm25;
+        s_weather.pm10 = result.data.pm10;
+      }
+      s_next = millis() + (result.forecastOk ? WEATHER_REFRESH_MS : 60000UL);
+    }
   }
-  s_next = millis() + (ok ? WEATHER_REFRESH_MS : 60000UL);
 
-  Serial.printf("[wx] %s  %s  %d C  %s | aqi %d %s  pm2.5 %d  pm10 %d\n",
-                ok ? "ok" : "fail", settings::cityName(), s_temp, s_cond,
-                s_aqi, aqiText(), s_pm25, s_pm10);
+  if (s_pending || WiFi.status() != WL_CONNECTED || (int32_t)(millis() - s_next) < 0) return;
+  Request request{settings::lat(), settings::lon(), s_generation};
+  s_pending = xQueueSend(s_requests, &request, 0) == pdPASS;
 }
 
-bool valid()        { return s_valid; }
 unsigned long lastUpdate() { return s_lastUpdate; }
-int  tempC()        { return s_temp; }
-const char* cond()  { return s_cond; }
-int  aqi()          { return s_aqi; }
+int tempC() { return s_weather.temp; }
+int aqi() { return s_weather.aqi; }
 
-int         apparentC() { return s_app; }
-int         humidity()  { return s_hum; }
+const char* cond() {
+  if (s_weather.code < 0) return "获取中";
+  if (s_weather.code <= 3 && s_weather.pm10 > 300) return "沙尘";
+  if (s_weather.code <= 3 && s_weather.pm25 > 75) return "霾";
+  return codeToText(s_weather.code);
+}
+
+int apparentC() { return s_weather.apparent; }
+int humidity() { return s_weather.humidity; }
 
 const char* textForCode(int code) {
   for (const Entry& e : kMap)
@@ -221,17 +237,17 @@ const char* textForCode(int code) {
   return "--";
 }
 
-int         dayCode(int i) { return (i >= 0 && i < 3) ? s_dayCode[i] : -1; }
-int         dayMax(int i)  { return (i >= 0 && i < 3) ? s_dayMax[i] : -999; }
-int         dayMin(int i)  { return (i >= 0 && i < 3) ? s_dayMin[i] : -999; }
+int         dayCode(int i) { return (i >= 0 && i < 3) ? s_weather.codes[i] : -1; }
+int         dayMax(int i)  { return (i >= 0 && i < 3) ? s_weather.highs[i] : -999; }
+int         dayMin(int i)  { return (i >= 0 && i < 3) ? s_weather.lows[i] : -999; }
 
 const char* aqiText() {
-  if (s_aqi < 0)   return "";
-  if (s_aqi <= 50)  return "优";
-  if (s_aqi <= 100) return "良";
-  if (s_aqi <= 150) return "轻度";
-  if (s_aqi <= 200) return "中度";
-  if (s_aqi <= 300) return "重度";
+  if (s_weather.aqi < 0)   return "";
+  if (s_weather.aqi <= 50)  return "优";
+  if (s_weather.aqi <= 100) return "良";
+  if (s_weather.aqi <= 150) return "轻度";
+  if (s_weather.aqi <= 200) return "中度";
+  if (s_weather.aqi <= 300) return "重度";
   return "严重";
 }
 

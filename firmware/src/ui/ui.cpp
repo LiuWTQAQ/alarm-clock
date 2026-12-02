@@ -518,8 +518,13 @@ void drawAlarmCard() {
   bellIcon(186, 121, 11, C_WARM);
   cnDraw(cn15, T(S_NEXT_ALARM), 206, 92, C_DIM, C_CARD);
 
+  if (!s_timeOk) {
+    cnDraw(cn18, "--:--", 206, 112, C_DIM, C_CARD);
+    return;
+  }
+
   alarms::Alarm a;
-  if (alarms::next(s_h, s_m, 2000 + s_year, s_mon, s_mday, s_wday, a)) {
+  if (alarms::next(s_h, s_m, s_year, s_mon, s_mday, s_wday, a)) {
     char buf[12];
     fmtHM(buf, sizeof(buf), a.hour, a.min);
     cnDraw(cn28, buf, 206, 110, C_TEXT, C_CARD);
@@ -569,7 +574,7 @@ void drawHomeHints() {
 
 void drawHome() {
   if (s_hasBg) drawBgImg(); else tft.fillScreen(C_BG);
-  rebuildDate();
+  if (s_timeOk) rebuildDate();
   drawHeader();
   drawClock();
   drawBar();
@@ -861,10 +866,12 @@ void drawWorldTimes() {
   for (int i = 0; i < 3; i++) {
     int y = 32 + i * 30;
     tft.fillRect(150, y, 166, 26, C_CARD);
-    struct tm t;
-    cityNow(i, t);
-    char b[12];
-    snprintf(b, sizeof(b), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    char b[12] = "--:--:--";
+    if (s_timeOk) {
+      struct tm t;
+      cityNow(i, t);
+      snprintf(b, sizeof(b), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    }
     cnDraw(cn28, b, 306 - cnWidth(cn28, b), y - 2, C_TEXT, C_CARD);
   }
 }
@@ -879,7 +886,7 @@ void drawWorldPage() {
     cnDraw(cn15, T(names[i]), 16, y + 6, C_DIM, C_CARD);
   }
   drawWorldTimes();
-  drawWorldMap();
+  if (s_timeOk) drawWorldMap();
   cnDraw(cn15, settings::lang() ? "tap to go back" : "点击空白处返回", 12, 222, C_DIM);
 }
 
@@ -937,23 +944,27 @@ void setBackground() {
 
 void tick(const struct tm& t) {
   bool wasOk = s_timeOk;
-  bool dateChanged = false;
-  static int lastWday = -1, lastDay = -1;
+  bool dateChanged = !wasOk || t.tm_year + 1900 != s_year ||
+                     t.tm_mon + 1 != s_mon || t.tm_mday != s_mday;
+  bool minuteChanged = !wasOk || dateChanged || t.tm_hour != s_h || t.tm_min != s_m;
 
   s_h = t.tm_hour; s_m = t.tm_min; s_s = t.tm_sec;
   s_wday = t.tm_wday;
   s_timeOk = true;
 
-  if (t.tm_wday != lastWday || t.tm_mday != lastDay) {
-    lastWday = t.tm_wday; lastDay = t.tm_mday;
+  if (dateChanged) {
     s_dow = t.tm_wday; s_mon = t.tm_mon + 1; s_mday = t.tm_mday; s_year = t.tm_year + 1900;
     rebuildDate();
-    dateChanged = true;
   }
 
-  if (s_page == P_WORLD) { drawWorldTimes(); return; }
+  if (s_page == P_WORLD) {
+    drawWorldTimes();
+    if (!wasOk || dateChanged) drawWorldMap();
+    return;
+  }
   if (s_page != P_HOME) return;
-  if (!wasOk || dateChanged) drawHeader();
+  if (dateChanged) drawHeader();
+  if (minuteChanged) drawAlarmCard();
   drawClock();
   drawBar();
 }

@@ -67,6 +67,14 @@ static void debugKeys() {
 }
 
 void loop() {
+  static time_t lastTick = 0;
+  const time_t now = time(nullptr);
+  struct tm local;
+  if (now != lastTick && net_time::localTime(local)) {
+    lastTick = now;
+    ui::tick(local);
+  }
+
   net_time::loop();
   mqttc::loop();
   debugKeys();
@@ -80,14 +88,6 @@ void loop() {
   int  rssi = net_time::rssi();
   ui::setWifi(up, rssi, net_time::ssid());
 
-  // clock, once per second
-  static int lastSec = -1;
-  struct tm t;
-  if (net_time::localTime(t) && t.tm_sec != lastSec) {
-    lastSec = t.tm_sec;
-    ui::tick(t);
-  }
-
   // city may change from the cloud; keep the card in sync
   static char lastCity[24] = "";
   if (strcmp(lastCity, settings::cityName())) {
@@ -96,17 +96,16 @@ void loop() {
     Serial.printf("[ui] city %s\n", lastCity);
   }
 
-  // weather, only when it actually changes
-  static int  lastTemp = -999;
-  static int  lastAqi  = -999;
-  static char lastCond[16] = "";
-  if (weather::valid() &&
-      (weather::tempC() != lastTemp || strcmp(lastCond, weather::cond()) != 0)) {
-    lastTemp = weather::tempC();
-    strncpy(lastCond, weather::cond(), sizeof(lastCond) - 1);
-    lastCond[sizeof(lastCond) - 1] = 0;
-    ui::setWeather(lastTemp, lastCond);
-    Serial.printf("[ui] weather %d C %s\n", lastTemp, lastCond);
+  // A refresh can change the forecast even when today's temperature is unchanged.
+  static unsigned long lastWeatherUpdate = 0;
+  static const char* lastCondition = nullptr;
+  static int lastAqi = -999;
+  const unsigned long weatherUpdate = weather::lastUpdate();
+  const char* condition = weather::cond();
+  if (weatherUpdate != lastWeatherUpdate || condition != lastCondition) {
+    lastWeatherUpdate = weatherUpdate;
+    lastCondition = condition;
+    ui::setWeather(weather::tempC(), condition);
   }
   if (weather::aqi() != lastAqi) {
     lastAqi = weather::aqi();

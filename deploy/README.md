@@ -25,6 +25,8 @@
 
 ## 三、后端服务（SSH）
 
+从仓库根目录运行下列命令。项目数据由 FastAPI 存入独立 SQLite 数据库，路径由 `ALARM_DB` 指定。
+
 ```bash
 # 独立用户与目录
 useradd -r -s /sbin/nologin alarm 2>/dev/null || true
@@ -34,7 +36,7 @@ chown -R alarm:alarm /opt/alarm
 # 虚拟环境（系统自带 Python 3.11）
 python3 -m venv /opt/alarm/venv
 /opt/alarm/venv/bin/pip install -q --upgrade pip
-/opt/alarm/venv/bin/pip install -q fastapi 'uvicorn[standard]' paho-mqtt
+/opt/alarm/venv/bin/pip install -r server/requirements.txt
 
 # systemd
 cp deploy/alarm.service /etc/systemd/system/alarm.service
@@ -72,4 +74,6 @@ cd ~/alarm-clock && git pull && ./deploy/deploy.sh
 |---|---|---|
 | 80 / 443 | 宝塔 nginx | 已开 |
 | 8001 | FastAPI | 否（127.0.0.1） |
-| 1883 / 8883 | MQTT（接设备时再开） | 8883 需在腾讯云 + 宝塔防火墙放行 |
+| 1883 | 当前 MQTT 原型，明文 | 私网联调，仅允许受信客户端和后端访问 |
+
+固件当前使用普通 TCP 连接 MQTT。`install_mosquitto.sh` 是原型部署脚本，会监听所有网卡并尝试放行 1883。联调时应配置私网监听地址与访问范围，保持云防火墙的公网入口关闭。公网设备连接需要先实现证书校验和 TLS，再配置独立的加密监听入口。

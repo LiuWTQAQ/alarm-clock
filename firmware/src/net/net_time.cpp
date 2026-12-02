@@ -11,6 +11,8 @@ enum State { S_WIFI, S_TIME, S_OK };
 State    s_state    = S_WIFI;
 uint32_t s_lastTry  = 0;
 uint32_t s_lastSync = 0;
+uint32_t s_reconnectAt = 0;
+bool s_reconnectPending = false;
 
 char     s_ssid[33] = WIFI_SSID;
 char     s_pass[65] = WIFI_PASS;
@@ -20,12 +22,6 @@ const char* kTz     = "CST-8";                 // Asia/Shanghai, no DST
 
 void startSntp() {
   configTzTime(kTz, kNtp[0], kNtp[1], kNtp[2]);
-}
-
-bool haveSaneTime() {
-  struct tm t;
-  if (!getLocalTime(&t, 0)) return false;
-  return t.tm_year > 120;                      // > 2020
 }
 
 void loadCreds() {
@@ -83,16 +79,21 @@ bool net_time::setCredentials(const char* ssid, const char* pass) {
   s_pass[sizeof(s_pass) - 1] = 0;
 
   WiFi.disconnect(true, false);
-  delay(200);
-  WiFi.begin(s_ssid, s_pass);
+  s_reconnectAt = millis() + 200;
+  s_reconnectPending = true;
   s_state = S_WIFI;
-  s_lastTry = millis();
   Serial.printf("[net] credentials -> %s, reconnecting\n", s_ssid);
   return true;
 }
 
 void net_time::loop() {
   uint32_t now = millis();
+  if (s_reconnectPending) {
+    if ((int32_t)(now - s_reconnectAt) < 0) return;
+    WiFi.begin(s_ssid, s_pass);
+    s_lastTry = now;
+    s_reconnectPending = false;
+  }
 
   switch (s_state) {
     case S_WIFI:
@@ -111,7 +112,7 @@ void net_time::loop() {
       break;
 
     case S_TIME:
-      if (haveSaneTime()) {
+      if (timeOk()) {
         s_state = S_OK;
         Serial.println("[net] time synced");
       } else if (now - s_lastSync > 20000) {
@@ -135,7 +136,10 @@ void net_time::loop() {
 }
 
 bool net_time::connected() { return WiFi.status() == WL_CONNECTED; }
-bool net_time::timeOk()    { return s_state == S_OK; }
+bool net_time::timeOk() {
+  struct tm t;
+  return localTime(t);
+}
 int  net_time::rssi()      { return connected() ? WiFi.RSSI() : 0; }
 
 bool net_time::localTime(struct tm& out) {
