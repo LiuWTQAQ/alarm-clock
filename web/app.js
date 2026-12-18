@@ -12,7 +12,7 @@ const I18N = {
     sent:'已下发，设备正在重连…',
     auto_hint:'修改后立即下发到设备', pushall:'重新下发全部设置',
     wx_updated:'天气更新', wx_never:'天气尚未更新', mins_ago:(m)=>`${m} 分钟前`,
-    wifi_hint:'下发后设备会断开并重连，约 5–10 秒。填错时可在设备本地页面（屏幕上的 IP）改回。', online:(w)=>w ? `在线 · ${w}` : '在线', offline:'离线（使用本地闹钟）',
+    wifi_hint:'下发后设备会断开并重连，约 5–10 秒。填错时可在设备本地页面（屏幕上的 IP）改回。', online:(w)=>w ? `在线 · ${w}` : '在线', offline:'离线', pendingSync:'闹钟待同步',
     down:'服务未启动', air:(n)=>`空气 ${n}`,
     lamp:'灯', lamp_hint:'继电器 · 卧室顶灯', ac:'空调', ac_hint:'红外 · 房间空调',
     on:'开', off:'关', alarms:'闹钟', add:'+ 新增', events:'事件',
@@ -26,9 +26,9 @@ const I18N = {
     save:'保存并下发', saving:'保存中…',
     saved_push:(x)=>`已保存，下发到设备：${x}`, saved_same:'已保存（与设备一致，无需下发）',
     save_fail:(e)=>`保存失败：${e}`,
-    dlg_new:'新增闹钟', dlg_edit:'编辑闹钟', time:'时间', repeat:'重复', label:'标签',
+    editor_cancel:'取消', editor_save:'保存', done:'完成', alarm_error:'保存或删除失败。请检查连接，或确认闹钟数量未达上限。', dlg_new:'新增闹钟', dlg_edit:'编辑闹钟', time:'时间', repeat:'重复', label:'标签',
     ring:'铃声', snooze:'稍后提醒', snooze_len:'稍后提醒时长', delete_alarm:'删除闹钟',
-    repeat_hint:'根据节假日安排设定闹钟，可设定为特定日期重复，也可以自定义闹钟。',
+    repeat_hint:'工作日会按节假日和调休安排调整，也可自选星期。',
     minutes:(n)=>`${n} 分钟`, days:['一','二','三','四','五','六','日'],
     days_long:['周一','周二','周三','周四','周五','周六','周日'],
     day_range:(a,b)=>`${a}至${b}`,
@@ -42,7 +42,7 @@ const I18N = {
     sent:'Pushed, the device is reconnecting…',
     auto_hint:'Changes are pushed immediately', pushall:'Push all settings again',
     wx_updated:'Weather updated', wx_never:'Weather not fetched yet', mins_ago:(m)=>`${m} min ago`,
-    wifi_hint:'The device drops and reconnects, about 5–10 s. If it fails, fix it on the device\'s local page (the IP shown on screen).', online:(w)=>w ? `Online · ${w}` : 'Online', offline:'Offline (local alarms)',
+    wifi_hint:'The device drops and reconnects, about 5–10 s. If it fails, fix it on the device\'s local page (the IP shown on screen).', online:(w)=>w ? `Online · ${w}` : 'Online', offline:'Offline', pendingSync:'Alarm sync pending',
     down:'Service unavailable', air:(n)=>`AQI ${n}`,
     lamp:'Light', lamp_hint:'Relay · bedroom ceiling light', ac:'AC', ac_hint:'IR · room air conditioner',
     on:'On', off:'Off', alarms:'Alarms', add:'+ Add', events:'Events',
@@ -56,9 +56,9 @@ const I18N = {
     save:'Save & push', saving:'Saving…',
     saved_push:(x)=>`Saved, pushed: ${x}`, saved_same:'Saved (already in sync)',
     save_fail:(e)=>`Save failed: ${e}`,
-    dlg_new:'New alarm', dlg_edit:'Edit alarm', time:'Time', repeat:'Repeat', label:'Label',
+    editor_cancel:'Cancel', editor_save:'Save', done:'Done', alarm_error:'Could not save or delete. Check the connection or the alarm limit.', dlg_new:'New alarm', dlg_edit:'Edit alarm', time:'Time', repeat:'Repeat', label:'Label',
     ring:'Sound', snooze:'Snooze', snooze_len:'Snooze duration', delete_alarm:'Delete alarm',
-    repeat_hint:'Set alarms around public holidays, specific dates, or your own schedule.',
+    repeat_hint:'Workdays follow the holiday calendar. You can also select individual days.',
     minutes:(n)=>`${n} min`, days:['M','T','W','T','F','S','S'],
     days_long:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],
     day_range:(a,b)=>`${a}–${b}`,
@@ -218,7 +218,9 @@ setInterval(paintClock, 1000);
 function paintState(s) {
   state = s;
   $('#dot').className = 'dot' + (s.online ? ' on' : '');
-  $('#conn').textContent = s.online ? tf('online', s.net?.ssid || '') : t('offline');
+  const connection = s.online ? tf('online', s.net?.ssid || '') : t('offline');
+  const pending = s.dirty || s.reported_rev !== s.rev;
+  $('#conn').textContent = pending ? connection + ' · ' + t('pendingSync') : connection;
   const cs = $('#curSsid');
   if (cs) cs.textContent = (lang === 'en' ? 'Current: ' : '当前：') + (s.net?.ssid || '—');
   const f = !!settings.fahrenheit;
@@ -349,30 +351,45 @@ $('#sName').addEventListener('blur', scheduleSave);
 
 /* ---------------------------------------------------------------- wheel */
 function buildWheel(el, count, init) {
-  el.innerHTML = '';
+  clearTimeout(el._t);
+  el.replaceChildren();
+  el.setAttribute('aria-valuemin', '0');
+  el.setAttribute('aria-valuemax', count - 1);
+  el.setAttribute('aria-label', el.id === 'wH' ? (lang === 'zh' ? '小时' : 'Hour') : (lang === 'zh' ? '分钟' : 'Minute'));
   for (let i = 0; i < count; i++) {
     const d = document.createElement('div');
     d.className = 'witem';
+    d.setAttribute('aria-hidden', 'true');
+    d.onclick = () => { el.scrollTop = i * ITEM; settleWheel(el); };
     d.textContent = String(i).padStart(2, '0');
     el.append(d);
   }
   el.scrollTop = init * ITEM;
   if (!el._bound) {
     el._bound = true;
+    el.addEventListener('keydown', event => {
+      const value = wheelValue(el);
+      const last = el.children.length - 1;
+      const next = {ArrowUp: value - 1, ArrowDown: value + 1, Home: 0, End: last}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      el.scrollTop = Math.max(0, Math.min(last, next)) * ITEM;
+      settleWheel(el);
+    });
     el.addEventListener('scroll', () => {
       clearTimeout(el._t);
       el._t = setTimeout(() => settleWheel(el), 110);
     });
   }
-  requestAnimationFrame(() => settleWheel(el));
+  settleWheel(el);
 }
 
 function settleWheel(el) {
   const max = el.children.length - 1;
   let idx = Math.round(el.scrollTop / ITEM);
   idx = Math.max(0, Math.min(max, idx));
-  el.scrollTop = idx * ITEM;
-  el._idx = idx;
+  if (Math.abs(el.scrollTop - idx * ITEM) > 1) el.scrollTop = idx * ITEM;
+  el.setAttribute('aria-valuenow', idx);
   [...el.children].forEach((c, i) => {
     const d = Math.abs(i - idx);
     c.classList.toggle('on', d === 0);
@@ -382,13 +399,17 @@ function settleWheel(el) {
 const wheelValue = el => Math.max(0, Math.min(el.children.length - 1, Math.round(el.scrollTop / ITEM)));
 
 /* ---------------------------------------------------------------- sheet */
+let editorTrigger, pickerTrigger;
 function openSheet(a) {
+  editorTrigger = document.activeElement;
+  $('#shError').hidden = true;
   editing = a ? {...a} : {h:7, m:30, mask:31, label:'', ring:'故事时间', snooze:true, snooze_min:9, on:true};
   $('#shTitle').textContent = a ? t('dlg_edit') : t('dlg_new');
   $('#vLabel').value = editing.label || '';
   $('#vLabel').placeholder = lang === 'en' ? 'Alarm' : '闹钟';
   $('#vRing').textContent = ringText(editing.ring);
   $('#vSnooze').checked = !!editing.snooze;
+  $('#rSnoozeMin').hidden = !editing.snooze;
   $('#vSnoozeMin').textContent = tf('minutes', editing.snooze_min);
   $('#vRepeat').textContent = maskText(editing.mask);
   $('#shDelete').hidden = !editing.id;
@@ -396,16 +417,19 @@ function openSheet(a) {
   document.body.style.overflow = 'hidden';
   buildWheel($('#wH'), 24, editing.h);
   buildWheel($('#wM'), 60, editing.m);
+  $('#shCancel').focus({preventScroll: true});
 }
 
 function closeSheet() {
+  if (!$('#picker').hidden) closePicker();
   $('#sheet').hidden = true;
   document.body.style.overflow = '';
   editing = null;
+  if (editorTrigger?.isConnected) editorTrigger.focus({preventScroll: true});
 }
 
 $('#shCancel').onclick = closeSheet;
-$('#shSave').onclick = async () => {
+$('#shSave').onclick = () => runAlarmAction(async () => {
   const body = {
     h: wheelValue($('#wH')), m: wheelValue($('#wM')),
     mask: editing.mask, on: editing.on !== false,
@@ -416,20 +440,65 @@ $('#shSave').onclick = async () => {
   if (editing.id) await api(`/api/devices/${DEV}/alarms/${editing.id}`, {method: 'PUT', body: JSON.stringify(body)});
   else await api(`/api/devices/${DEV}/alarms`, {method: 'POST', body: JSON.stringify(body)});
   closeSheet(); refresh();
-};
-$('#shDelete').onclick = async () => {
+});
+$('#shDelete').onclick = () => runAlarmAction(async () => {
   if (!editing?.id) return;
   await api(`/api/devices/${DEV}/alarms/${editing.id}`, {method: 'DELETE'});
   closeSheet(); refresh();
-};
+});
+
+async function runAlarmAction(action) {
+  const buttons = ['#shSave', '#shDelete', '#shCancel'].map($);
+  buttons.forEach(button => { button.disabled = true; });
+  const error = $('#shError');
+  error.hidden = true;
+  try {
+    await action();
+  } catch {
+    error.textContent = t('alarm_error');
+    error.hidden = false;
+    error.scrollIntoView({block: 'nearest'});
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+$('#vSnooze').onchange = () => { $('#rSnoozeMin').hidden = !$('#vSnooze').checked; };
 $('#addBtn').onclick = () => openSheet(null);
 
 /* ---------------------------------------------------------------- pickers */
 function openPicker(title) {
+  pickerTrigger = document.activeElement;
+  $('.editor-panel').inert = true;
   $('#pkTitle').textContent = title;
   $('#picker').hidden = false;
+  $('#pkClose').focus({preventScroll: true});
 }
-function closePicker() { $('#picker').hidden = true; }
+function closePicker() {
+  $('#picker').hidden = true;
+  $('.editor-panel').inert = false;
+  if (pickerTrigger?.isConnected) pickerTrigger.focus({preventScroll: true});
+}
+document.addEventListener('keydown', event => {
+  if ($('#sheet').hidden) return;
+  const pickerOpen = !$('#picker').hidden;
+  if (event.key === 'Escape') {
+    if (pickerOpen) closePicker();
+    else if (!$('#shCancel').disabled) closeSheet();
+    event.preventDefault();
+  } else if (event.key === 'Tab') {
+    const panel = $(pickerOpen ? '.picker-panel' : '.editor-panel');
+    const controls = [...panel.querySelectorAll('button:not(:disabled), input, [tabindex="0"]')]
+      .filter(control => control.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (event.shiftKey && document.activeElement === first) {
+      last?.focus();
+      event.preventDefault();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      first?.focus();
+      event.preventDefault();
+    }
+  }
+});
 $('#pkClose').onclick = closePicker;
 
 $('#rRepeat').onclick = () => {
@@ -448,9 +517,11 @@ $('#rRepeat').onclick = () => {
     const c = document.createElement('button');
     c.className = 'day' + (editing.mask & (1 << i) ? ' on' : '');
     c.textContent = d;
+    c.setAttribute('aria-pressed', String(c.classList.contains('on')));
     c.onclick = () => {
       editing.mask ^= (1 << i);
       c.classList.toggle('on');
+      c.setAttribute('aria-pressed', String(c.classList.contains('on')));
       $('#vRepeat').textContent = maskText(editing.mask);
       $$('#pkBody .row b').forEach((b, k) => {
         b.textContent = PRESETS[k][0] === editing.mask ? '✓' : '';

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#08080a">
 <title data-i18n="title">闹钟 · 远程控制</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=20261217-glass">
 </head>
 <body>
 <nav class="tabs">
@@ -151,19 +151,19 @@
 
 <!-- ------------------------------------------------ alarm sheet -->
 <div id="sheet" class="sheet" hidden>
-  <div class="panel">
+  <div class="panel editor-panel" role="dialog" aria-modal="true" aria-labelledby="shTitle">
     <header class="head">
-      <button id="shCancel" class="circ" aria-label="cancel">✕</button>
+      <button id="shCancel" class="circ" data-i18n="editor_cancel">取消</button>
       <h3 id="shTitle">编辑闹钟</h3>
-      <button id="shSave" class="circ accent" aria-label="save">✓</button>
+      <button id="shSave" class="circ accent" data-i18n="editor_save">保存</button>
     </header>
 
     <div class="body">
       <div class="wheel">
-        <div class="band"></div>
-        <div class="wcol" id="wH"></div>
+        <div class="band" aria-hidden="true"></div>
+        <div class="wcol" id="wH" role="spinbutton" tabindex="0" aria-label="小时"></div>
         <div class="wsep">:</div>
-        <div class="wcol" id="wM"></div>
+        <div class="wcol" id="wM" role="spinbutton" tabindex="0" aria-label="分钟"></div>
       </div>
 
       <div class="group">
@@ -177,20 +177,21 @@
           <input id="vLabel" class="rin" maxlength="9" placeholder="闹钟"></label>
         <button class="row tap" id="rRing"><span data-i18n="ring">铃声</span>
           <b id="vRing">故事时间</b><i class="chev">›</i></button>
-        <div class="row"><span data-i18n="snooze">稍后提醒</span>
-          <label class="switch"><input type="checkbox" id="vSnooze" checked><span></span></label></div>
+        <div class="row"><span id="snoozeLabel" data-i18n="snooze">稍后提醒</span>
+          <label class="switch"><input type="checkbox" id="vSnooze" aria-labelledby="snoozeLabel" checked><span></span></label></div>
         <button class="row tap" id="rSnoozeMin"><span data-i18n="snooze_len">稍后提醒时长</span>
           <b id="vSnoozeMin">9 分钟</b><i class="chev">›</i></button>
       </div>
 
+      <p id="shError" class="editor-error" role="alert" hidden></p>
       <button class="row danger" id="shDelete" data-i18n="delete_alarm">删除闹钟</button>
     </div>
   </div>
 
   <div id="picker" class="picker" hidden>
-    <div class="panel">
+    <div class="panel picker-panel" role="dialog" aria-modal="true" aria-labelledby="pkTitle">
       <header class="head">
-        <button id="pkClose" class="circ">✕</button>
+        <button id="pkClose" class="circ" data-i18n="done">完成</button>
         <h3 id="pkTitle"></h3>
         <span class="circ blank"></span>
       </header>
@@ -199,6 +200,6 @@
   </div>
 </div>
 
-<script src="app.js"></script>
+<script src="app.js?v=20261217-glass"></script>
 </body>
 </html>
