@@ -16,7 +16,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,7 +32,7 @@ MQTT_URL = os.environ.get("MQTT_URL", "")
 DEV = "a943f8"                      # the only device for now
 
 AUTH_USER = os.environ.get("ALARM_USER", "LiuWT")
-AUTH_PASS = os.environ.get("ALARM_PASS", "L0219")
+AUTH_PASS = os.environ.get("ALARM_PASS", "")
 SESSION_TTL = 7 * 24 * 3600
 COOKIE = "sid"
 
@@ -41,7 +41,7 @@ app = FastAPI(title="Alarm Clock API",
               docs_url=None if _PROD else "/docs",
               redoc_url=None if _PROD else "/redoc",
               openapi_url=None if _PROD else "/openapi.json")
-_lock = threading.Lock()
+_lock = threading.RLock()
 _conn = sqlite3.connect(DB, check_same_thread=False)
 _conn.row_factory = sqlite3.Row
 _queue: dict[str, list] = {}        # dev -> list of {"topic","payload"}
@@ -79,10 +79,14 @@ def init():
             user TEXT PRIMARY KEY, salt TEXT, pw TEXT)""")
     db("""CREATE TABLE IF NOT EXISTS sessions(
             token TEXT PRIMARY KEY, user TEXT, ts INT)""")
-    if not _conn.execute("SELECT 1 FROM users WHERE user=?", (AUTH_USER,)).fetchone():
+    if len(AUTH_PASS) < 12:
+        raise RuntimeError("Set ALARM_PASS to a unique password of at least 12 characters")
+    if not check_login(AUTH_USER, AUTH_PASS):
         salt = secrets.token_hex(16)
-        db("INSERT INTO users(user,salt,pw) VALUES(?,?,?)",
-           (AUTH_USER, salt, hash_pw(AUTH_PASS, salt)))
+        with _conn:
+            _conn.execute("INSERT OR REPLACE INTO users(user,salt,pw) VALUES(?,?,?)",
+                          (AUTH_USER, salt, hash_pw(AUTH_PASS, salt)))
+            _conn.execute("DELETE FROM sessions WHERE user=?", (AUTH_USER,))
 
     if not _conn.execute("SELECT 1 FROM devices WHERE id=?", (DEV,)).fetchone():
         db("INSERT INTO devices(id,name,online,rev,state,last_seen) VALUES(?,?,0,0,?,0)",
@@ -101,7 +105,7 @@ def hash_pw(pw: str, salt: str) -> str:
 
 def check_login(user: str, pw: str) -> bool:
     row = _conn.execute("SELECT salt,pw FROM users WHERE user=?", (user,)).fetchone()
-    if not row:
+    if not row or user != AUTH_USER:
         hmac.compare_digest(hash_pw(pw, "00" * 16), hash_pw(pw, "00" * 16))
         return False
     return hmac.compare_digest(hash_pw(pw, row["salt"]), row["pw"])
@@ -121,7 +125,7 @@ def current_user(request: Request) -> Optional[str]:
     row = _conn.execute("SELECT user,ts FROM sessions WHERE token=?", (tok,)).fetchone()
     if not row or row["ts"] < int(time.time()) - SESSION_TTL:
         return None
-    return row["user"]
+    return row["user"] if row["user"] == AUTH_USER else None
 
 
 PUBLIC = {"/api/login", "/api/health", "/api/weather"}
@@ -130,6 +134,8 @@ PUBLIC = {"/api/login", "/api/health", "/api/weather"}
 @app.middleware("http")
 async def auth_guard(request: Request, call_next):
     path = request.url.path
+    if _PROD and path.startswith("/api/sim/"):
+        return JSONResponse({"detail": "not found"}, status_code=404)
     if path.startswith("/api/") and path not in PUBLIC:
         if not current_user(request):
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
@@ -146,35 +152,62 @@ def bus_publish(topic: str, payload: dict):
         _queue.setdefault(dev, []).append({"topic": topic, "payload": payload})
 
 
-def _import_alarms(dev: str, items: list):
-    """设备端自己改过闹钟 -> 覆盖云端表（设备是唯一的编辑来源之一）。"""
-    items = [a for a in items if isinstance(a, dict)][:5]
-    cur = db("SELECT h,m,mask,on_,label FROM alarms WHERE dev=? ORDER BY id", (dev,)).fetchall()
-    # 设备刚上电还没收到 alarm.sync 时会先报空表，别用它把云端清空
-    if not items and cur:
-        return
-    incoming = [(int(a.get("h", 7)) % 24, int(a.get("m", 0)) % 60,
-                 int(a.get("mask", 0)) & 0x7F, 1 if a.get("on") else 0,
-                 str(a.get("label", ""))[:9]) for a in items]
-    if [tuple(r) for r in cur] == incoming:
-        return
-    db("DELETE FROM alarms WHERE dev=?", (dev,))
-    for i, (h, m, mask, on, label) in enumerate(incoming, 1):
-        db("INSERT INTO alarms(dev,id,h,m,mask,on_,label,snooze,snooze_min,ring) "
-           "VALUES(?,?,?,?,?,?,?,1,9,'')", (dev, i, h, m, mask, on, label))
-    print(f"[sync] device {dev} pushed {len(incoming)} alarm(s)")
+def _reconcile(dev, payload, now):
+    """Only explicit local edits based on the current revision may change the schedule."""
+    with _lock, _conn:
+        row = _conn.execute("SELECT rev FROM devices WHERE id=?", (dev,)).fetchone()
+        if not row:
+            return None
+        rev = row["rev"]
+        _conn.execute("UPDATE devices SET state=?,online=1,last_seen=?,fw=? WHERE id=?",
+                      (json.dumps(payload, ensure_ascii=False), now, payload.get("fw"), dev))
+        if type(payload.get("dirty")) is not bool or type(payload.get("rev")) is not int:
+            return None
+        if payload["rev"] < rev:
+            return _schedule_command(dev, rev)
+        if rev == 0 and payload["rev"] == 0 and not payload["dirty"]:
+            # Establish stable IDs on a newly paired device.
+            return _schedule_command(dev, 1)
+        if payload["rev"] != rev or payload["dirty"] is not True:
+            return None
+        items = payload.get("alarms")
+        if not isinstance(items, list) or len(items) > 5:
+            return None
+        existing = {r["id"]: alarm_row(r) for r in _conn.execute(
+            "SELECT * FROM alarms WHERE dev=?", (dev,))}
+        new_id = max(existing, default=0) + 1
+        rows = []
+        used = set()
+        for item in items:
+            if not isinstance(item, dict):
+                return None
+            aid = item.get("id", 0)
+            if type(aid) is not int or aid in used or (aid and aid not in existing):
+                return None
+            if not aid:
+                aid = new_id
+                new_id += 1
+            used.add(aid)
+            try:
+                alarm = AlarmIn(**{**existing.get(aid, {}), **item})
+            except ValueError:
+                return None
+            rows.append((dev, aid, alarm.h, alarm.m, alarm.mask, alarm.on, alarm.label,
+                         alarm.snooze, alarm.snooze_min, alarm.ring))
+        _conn.execute("DELETE FROM alarms WHERE dev=?", (dev,))
+        _conn.executemany("INSERT INTO alarms(dev,id,h,m,mask,on_,label,snooze,snooze_min,ring) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+        return _schedule_command(dev, rev + 1)
 
 
 def device_message(dev: str, kind: str, payload: dict):
-    """Device -> cloud, called by MQTT subscriber or by /api/sim/pub."""
+    if dev != DEV or not isinstance(payload, dict):
+        return
     now = int(time.time())
     if kind == "state":
-        db("UPDATE devices SET state=?, online=1, last_seen=?, rev=? WHERE id=?",
-           (json.dumps(payload, ensure_ascii=False), now,
-            payload.get("rev", 0), dev))
-        _online[dev] = True
-        if isinstance(payload.get("alarms"), list):
-            _import_alarms(dev, payload["alarms"])
+        command = _reconcile(dev, payload, now)
+        if command:
+            bus_publish(f"alarm/{dev}/cmd", command)
     elif kind == "event":
         db("INSERT INTO events(dev,ts,type,payload) VALUES(?,?,?,?)",
            (dev, payload.get("ts", now), payload.get("type", "?"),
@@ -190,25 +223,28 @@ def device_message(dev: str, kind: str, payload: dict):
 
 
 def _mqtt_parts():
-    """mqtt://user:pass@host:1883  ->  (host, port, user, pass)"""
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse, unquote
     u = urlparse(MQTT_URL)
-    return (u.hostname or "127.0.0.1", u.port or 1883,
-            u.username, u.password)
+    tls = u.scheme == "mqtts"
+    if not u.hostname or not (tls or (u.scheme == "mqtt" and u.hostname in ("127.0.0.1", "localhost", "::1"))):
+        raise ValueError("Only mqtts:// or local loopback MQTT is supported")
+    return u.hostname, u.port or (8883 if tls else 1883), unquote(u.username or ""), unquote(u.password or ""), tls
 
 
 def _mqtt_publish(topic, payload):
     import paho.mqtt.publish as publish
-    host, port, user, pwd = _mqtt_parts()
+    host, port, user, pwd, tls = _mqtt_parts()
     auth = {"username": user, "password": pwd} if user else None
     publish.single(topic, json.dumps(payload, ensure_ascii=False), qos=1,
-                   hostname=host, port=port, auth=auth)
+                   hostname=host, port=port, auth=auth, tls={} if tls else None)
 
 
 def mqtt_worker():
     import paho.mqtt.client as mqtt
     client = mqtt.Client(client_id="alarm-cloud")
-    host, port, user, pwd = _mqtt_parts()
+    host, port, user, pwd, tls = _mqtt_parts()
+    if tls:
+        client.tls_set()
     if user:
         client.username_pw_set(user, pwd)
 
@@ -218,14 +254,21 @@ def mqtt_worker():
         except Exception:
             return
         parts = msg.topic.split("/")
-        if len(parts) == 3:
-            device_message(parts[1], parts[2], payload)
+        if len(parts) == 3 and not msg.retain:
+            try:
+                device_message(parts[1], parts[2], payload)
+            except Exception as exc:
+                print("[mqtt] processing failed", type(exc).__name__)
+
+    def on_connect(client, userdata, flags, rc, *args):
+        if rc == 0:
+            client.subscribe([(f"alarm/{DEV}/{kind}", 1)
+                              for kind in ("state", "event", "ack", "online")])
 
     client.on_message = on_message
-    client.connect(host, port, 30)
-    client.subscribe([("alarm/+/state", 1), ("alarm/+/event", 1),
-                      ("alarm/+/ack", 1), ("alarm/+/online", 1)])
-    client.loop_forever()
+    client.on_connect = on_connect
+    client.connect_async(host, port, 30)
+    client.loop_forever(retry_first_connection=True)
 
 
 DEFAULT_SETTINGS = {
@@ -236,14 +279,14 @@ DEFAULT_SETTINGS = {
 
 # ---------------------------------------------------------------- models
 class AlarmIn(BaseModel):
-    h: int
-    m: int
-    mask: int = 0
+    h: int = Field(ge=0, le=23)
+    m: int = Field(ge=0, le=59)
+    mask: int = Field(default=0, ge=0, le=127)
     on: bool = True
-    label: str = ""
+    label: str = Field(default="", max_length=9)
     snooze: bool = True
     snooze_min: int = 9
-    ring: str = "故事时间"
+    ring: str = Field(default="故事时间", max_length=12)
 
 
 # ---------------------------------------------------------------- auth routes
@@ -376,6 +419,7 @@ def state(dev: str):
     if not row:
         raise HTTPException(404, "device not found")
     st = json.loads(row["state"] or "{}")
+    st["reported_rev"] = st.get("rev")
     st["rev"] = row["rev"]
     st["online"] = bool(row["online"]) and (time.time() - row["last_seen"] < 30)
     return st
@@ -425,52 +469,71 @@ def alarms(dev: str):
     return [alarm_row(r) for r in rows]
 
 
-def _sync(dev: str):
-    """Push the whole alarm table to the device and bump the revision."""
-    rev = db("SELECT rev FROM devices WHERE id=?", (dev,)).fetchone()["rev"] + 1
-    db("UPDATE devices SET rev=? WHERE id=?", (rev, dev))
-    rows = db("SELECT * FROM alarms WHERE dev=? ORDER BY id", (dev,)).fetchall()
-    items = [alarm_row(r) for r in rows]
-    cmd = {"id": str(uuid.uuid4()), "op": "alarm.sync", "ts": int(time.time()),
-           "rev": rev, "alarms": items}
-    db("INSERT INTO commands VALUES(?,?,?,?,?,?)",
-       (cmd["id"], dev, "alarm.sync", json.dumps(cmd, ensure_ascii=False), "sent", cmd["ts"]))
-    bus_publish(f"alarm/{dev}/cmd", cmd)
-    return rev
+def _schedule_command(dev, rev):
+    _conn.execute("UPDATE devices SET rev=? WHERE id=?", (rev, dev))
+    rows = _conn.execute("SELECT * FROM alarms WHERE dev=? ORDER BY id", (dev,))
+    command = {"id": str(uuid.uuid4()), "op": "alarm.sync", "ts": int(time.time()),
+               "rev": rev, "alarms": [alarm_row(r) for r in rows]}
+    _conn.execute("INSERT INTO commands VALUES(?,?,?,?,?,?)",
+                  (command["id"], dev, "alarm.sync", json.dumps(command, ensure_ascii=False),
+                   "pending", command["ts"]))
+    return command
+
+
+def _edit_alarm(dev, aid, alarm):
+    with _lock, _conn:
+        device = _conn.execute("SELECT rev FROM devices WHERE id=?", (dev,)).fetchone()
+        if not device:
+            raise HTTPException(404, "device not found")
+        ids = [r[0] for r in _conn.execute("SELECT id FROM alarms WHERE dev=?", (dev,))]
+        if aid is None:
+            if len(ids) >= 5:
+                raise HTTPException(409, "alarm limit reached")
+            aid = max(ids, default=0) + 1
+        elif aid not in ids:
+            raise HTTPException(404, "alarm not found")
+        if alarm is None:
+            _conn.execute("DELETE FROM alarms WHERE dev=? AND id=?", (dev, aid))
+        else:
+            _conn.execute("INSERT OR REPLACE INTO alarms(dev,id,h,m,mask,on_,label,snooze,snooze_min,ring) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (dev, aid, alarm.h, alarm.m, alarm.mask, alarm.on, alarm.label,
+                           alarm.snooze, max(1, min(30, alarm.snooze_min)), alarm.ring))
+        command = _schedule_command(dev, device["rev"] + 1)
+    try:
+        bus_publish(f"alarm/{dev}/cmd", command)
+    except OSError:
+        # The next device report requests the latest committed revision.
+        pass
+    return {"id": aid, "rev": command["rev"]}
 
 
 @app.post("/api/devices/{dev}/alarms")
 def alarm_add(dev: str, a: AlarmIn):
-    nxt = db("SELECT COALESCE(MAX(id),0)+1 n FROM alarms WHERE dev=?", (dev,)).fetchone()["n"]
-    db("INSERT INTO alarms(dev,id,h,m,mask,on_,label,snooze,snooze_min,ring) "
-       "VALUES(?,?,?,?,?,?,?,?,?,?)",
-       (dev, nxt, a.h % 24, a.m % 60, a.mask, 1 if a.on else 0, a.label[:9],
-        1 if a.snooze else 0, max(1, min(30, a.snooze_min)), a.ring[:12]))
-    return {"id": nxt, "rev": _sync(dev)}
+    return _edit_alarm(dev, None, a)
 
 
 @app.put("/api/devices/{dev}/alarms/{aid}")
 def alarm_update(dev: str, aid: int, a: AlarmIn):
-    db("UPDATE alarms SET h=?,m=?,mask=?,on_=?,label=?,snooze=?,snooze_min=?,ring=? "
-       "WHERE dev=? AND id=?",
-       (a.h % 24, a.m % 60, a.mask, 1 if a.on else 0, a.label[:9],
-        1 if a.snooze else 0, max(1, min(30, a.snooze_min)), a.ring[:12], dev, aid))
-    return {"rev": _sync(dev)}
+    return _edit_alarm(dev, aid, a)
 
 
 @app.delete("/api/devices/{dev}/alarms/{aid}")
 def alarm_del(dev: str, aid: int):
-    db("DELETE FROM alarms WHERE dev=? AND id=?", (dev, aid))
-    return {"rev": _sync(dev)}
+    return _edit_alarm(dev, aid, None)
 
 
 @app.post("/api/devices/{dev}/cmd")
 async def cmd(dev: str, body: dict):
+    if dev != DEV:
+        raise HTTPException(404, "device not found")
+    if body.get("op") == "alarm.sync":
+        raise HTTPException(400, "Use the alarms API")
     body = dict(body)
     body.setdefault("id", str(uuid.uuid4()))
     body.setdefault("ts", int(time.time()))
     db("INSERT INTO commands VALUES(?,?,?,?,?,?)",
-       (body["id"], dev, body.get("op", "?"), json.dumps(body, ensure_ascii=False),
+       (body["id"], dev, body.get("op", "?"), json.dumps({k:v for k,v in body.items() if k != "pass"}, ensure_ascii=False),
         "sent", body["ts"]))
     bus_publish(f"alarm/{dev}/cmd", body)
     return {"id": body["id"], "status": "sent"}
@@ -562,6 +625,7 @@ app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")
 
 init()
 if MQTT_URL:
+    _mqtt_parts()
     threading.Thread(target=mqtt_worker, daemon=True).start()
 
 if __name__ == "__main__":

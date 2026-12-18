@@ -4,6 +4,11 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
+#include <TJpg_Decoder.h>
+#include "secrets.h"
+#ifndef WEB_PASSWORD
+#define WEB_PASSWORD ""
+#endif
 #include "settings.h"
 #include "weather.h"
 #include "net_time.h"
@@ -16,6 +21,29 @@ WebServer server(80);
 bool      s_started = false;
 File      s_upload;
 bool      s_uploadOk = false;
+
+const char* kTemporary = "/upload.tmp";
+constexpr size_t kMaxBytes = 512 * 1024;
+
+bool allowed() {
+  String origin = server.header("Origin");
+  if (origin.length() && origin != "http://" + server.hostHeader()) return false;
+  return server.authenticate("admin", WEB_PASSWORD);
+}
+
+bool authorize() {
+  if (allowed()) return true;
+  server.requestAuthentication(DIGEST_AUTH, "alarm-clock");
+  return false;
+}
+
+String escapeHtml(String value) {
+  value.replace("&", "&amp;");
+  value.replace("<", "&lt;");
+  value.replace(">", "&gt;");
+  value.replace("\"", "&quot;");
+  return value;
+}
 
 const char* HEAD = R"HTML(<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>智能闹钟设置</title>
@@ -48,14 +76,14 @@ const char* MID = R"HTML(</select><button>保存城市</button>
 <button>上传并应用</button>
 <div class="note">图片会按等比缩放铺满屏幕，并自动压暗一半以保证文字可读。上传后立即生效。</div>
 <img src="/bg.jpg" alt="当前背景" onerror="this.style.display='none'">
-<button formaction="/bg/clear" formmethod="get" style="background:#30363d">恢复默认背景</button></form>
+<button formaction="/bg/clear" formmethod="post" formenctype="application/x-www-form-urlencoded" style="background:#30363d">恢复默认背景</button></form>
 </body></html>)HTML";
 
 String page() {
   String p;
   p.reserve(4096);
   p += HEAD;
-  p += net_time::ssid();
+  p += escapeHtml(net_time::ssid());
   p += MIDW;
   for (int i = 0; i < settings::cityCount(); i++) {
     p += "<option value=\"";
@@ -71,10 +99,12 @@ String page() {
 }
 
 void handleRoot() {
+  if (!authorize()) return;
   server.send(200, "text/html; charset=utf-8", page());
 }
 
 void handleSave() {
+  if (!authorize()) return;
   int i = server.arg("city").toInt();
   settings::setCityIndex(i);
   ui::setCity(settings::cityName());
@@ -86,6 +116,7 @@ void handleSave() {
 }
 
 void handleWifi() {
+  if (!authorize()) return;
   String ssid = server.arg("ssid");
   String pass = server.arg("pass");
   ssid.trim();
@@ -95,11 +126,14 @@ void handleWifi() {
     return;
   }
   if (!pass.length()) pass = String(net_time::pass());
-  net_time::setCredentials(ssid.c_str(), pass.c_str());
+  if (!net_time::setCredentials(ssid.c_str(), pass.c_str())) {
+    server.send(400, "text/plain", "Invalid Wi-Fi settings");
+    return;
+  }
   server.send(200, "text/html; charset=utf-8",
               "<meta charset=utf-8><meta name=viewport content='width=device-width'>"
               "<body style='font-family:sans-serif;background:#0e1116;color:#e6e9ef;padding:24px'>"
-              "<h3>已保存</h3><p>正在连接 <b>" + ssid + "</b>，约 5–10 秒。</p>"
+              "<h3>已保存</h3><p>正在连接 <b>" + escapeHtml(ssid) + "</b>，约 5–10 秒。</p>"
               "<p>屏幕顶部会显示新网络名；若 30 秒后仍显示旧名或离线，请重新连接旧网络后改回。</p>"
               "</body>");
 }
@@ -107,19 +141,44 @@ void handleWifi() {
 void handleUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    s_upload = LittleFS.open("/bg.jpg", "w");
+    s_uploadOk = false;
+    if (!allowed()) return;
+    s_upload = LittleFS.open(kTemporary, "w");
     s_uploadOk = (bool)s_upload;
-    Serial.printf("[cfg] upload start: %s\n", up.filename.c_str());
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (s_upload) s_upload.write(up.buf, up.currentSize);
-  } else if (up.status == UPLOAD_FILE_END) {
+  } else if (up.status == UPLOAD_FILE_WRITE && s_uploadOk) {
+    s_uploadOk = up.totalSize + up.currentSize <= kMaxBytes &&
+                 s_upload.write(up.buf, up.currentSize) == up.currentSize;
+  } else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) {
     if (s_upload) s_upload.close();
-    Serial.printf("[cfg] upload end: %u bytes\n", (unsigned)up.totalSize);
-    if (s_uploadOk) ui::setBackground();
+    if (up.status == UPLOAD_FILE_ABORTED) s_uploadOk = false;
   }
 }
 
+void finishUpload() {
+  if (!authorize()) return;
+  uint16_t width = 0, height = 0;
+  bool valid = s_uploadOk;
+  s_uploadOk = false;
+  if (valid) {
+    File file = LittleFS.open(kTemporary, "r");
+    valid = file && file.size() >= 4 && file.size() <= kMaxBytes &&
+            file.seek(file.size() - 2) && file.read() == 0xff && file.read() == 0xd9;
+    file.close();
+  }
+  if (!valid || TJpgDec.getFsJpgSize(&width, &height, kTemporary, LittleFS) != JDR_OK ||
+      !width || !height || width > 2560 || height > 1920 ||
+      !LittleFS.rename(kTemporary, "/bg.jpg")) {
+    LittleFS.remove(kTemporary);
+    server.send(400, "text/plain", "Upload a JPEG up to 512 KiB and 2560 x 1920");
+    return;
+  }
+  ui::setBackground();
+  server.sendHeader("Location", "/", true);
+  server.send(303, "text/plain", "");
+}
+
 void handleBg() {
+  if (!authorize()) return;
   File f = LittleFS.open("/bg.jpg", "r");
   if (!f) { server.send(404, "text/plain", "no background"); return; }
   server.streamFile(f, "image/jpeg");
@@ -129,14 +188,15 @@ void handleBg() {
 }  // namespace
 
 void begin() {
-  LittleFS.begin(true);
+  if (!strlen(WEB_PASSWORD)) return;
+  const char* headers[] = {"Origin"};
+  server.collectHeaders(headers, 1);
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/wifi", HTTP_POST, handleWifi);
-  server.on("/upload", HTTP_POST,
-            []() { server.sendHeader("Location", "/", true); server.send(302, "text/plain", ""); },
-            handleUpload);
-  server.on("/bg/clear", []() {
+  server.on("/upload", HTTP_POST, finishUpload, handleUpload);
+  server.on("/bg/clear", HTTP_POST, []() {
+    if (!authorize()) return;
     ui::clearBackground();
     server.sendHeader("Location", "/", true);
     server.send(302, "text/plain", "");

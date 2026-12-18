@@ -8,7 +8,39 @@ namespace {
 
 Alarm      s_a[kMax];
 int        s_n = 0;
-Preferences prefs;
+struct Snapshot {
+  uint32_t revision;
+  uint8_t count;
+  bool dirty;
+  Alarm list[kMax];
+};
+Snapshot committed{};
+struct LegacyAlarm {
+  uint8_t hour, min, mask;
+  bool on;
+  char label[10];
+};
+
+void restore() {
+  s_n = committed.count;
+  memcpy(s_a, committed.list, sizeof(s_a));
+}
+
+bool persist(uint32_t revision, bool dirty) {
+  Snapshot next{};
+  next.revision = revision;
+  next.count = s_n;
+  next.dirty = dirty;
+  memcpy(next.list, s_a, s_n * sizeof(Alarm));
+  Preferences prefs;
+  bool ok = prefs.begin("alm", false) &&
+            prefs.putBytes("snapshot", &next, sizeof(next)) == sizeof(next);
+  prefs.end();
+  if (ok) committed = next;
+  else Serial.printf("[alm] NVS write failed\n");
+  restore();
+  return ok;
+}
 
 }  // namespace
 
@@ -21,27 +53,40 @@ void setAlarm(Alarm& a, uint8_t h, uint8_t m, uint8_t mask, bool on, const char*
   a.label[sizeof(a.label) - 1] = 0;
 }
 
-namespace {
-
-void defaults() {
-  s_n = 1;
-  setAlarm(s_a[0], 7, 30, 0x1F, true, "起床");
-}
-
-}  // namespace
-
 void begin() {
-  prefs.begin("alm", false);
-  s_n = prefs.getInt("n", 0);
-  size_t got = prefs.getBytesLength("list");
-  if (s_n <= 0 || s_n > kMax || got != sizeof(Alarm) * (size_t)s_n) {
-    s_n = 0;
-    defaults();
+  Preferences prefs;
+  committed = {};
+  if (!prefs.begin("alm", false)) {
+    restore();
+    return;
+  }
+  if (prefs.isKey("snapshot")) {
+    if (prefs.getBytes("snapshot", &committed, sizeof(committed)) != sizeof(committed)
+        || committed.count > kMax) {
+      committed = {};
+      Serial.printf("[alm] invalid snapshot\n");
+    }
   } else {
-    prefs.getBytes("list", s_a, got);
+    int count = prefs.getInt("n", -1);
+    LegacyAlarm old[kMax]{};
+    if (count == -1) {
+      committed.count = 1;
+      setAlarm(committed.list[0], 7, 30, 31, true, "起床");
+    } else if (count > 0 && count <= kMax &&
+               prefs.getBytes("list", old, count * sizeof(LegacyAlarm)) == count * sizeof(LegacyAlarm)) {
+      committed.count = count;
+      for (int i = 0; i < count; ++i) {
+        old[i].label[9] = 0;
+        setAlarm(committed.list[i], old[i].hour, old[i].min, old[i].mask, old[i].on, old[i].label);
+      }
+    }
   }
   prefs.end();
+  restore();
 }
+
+uint32_t revision() { return committed.revision; }
+bool dirty() { return committed.dirty; }
 
 int    count()   { return s_n; }
 Alarm* at(int i) { return (i >= 0 && i < s_n) ? &s_a[i] : nullptr; }
@@ -51,8 +96,8 @@ int add() {
   Alarm& a = s_a[s_n];
   setAlarm(a, 7, 0, 0x7F, true, "");
   s_n++;
-  save();
-  return s_n - 1;
+  a.id = 0;
+  return save() ? s_n - 1 : -1;
 }
 
 void removeAt(int i) {
@@ -62,14 +107,12 @@ void removeAt(int i) {
   save();
 }
 
-void replaceAll(const Alarm* list, int n) {
-  if (n < 0) n = 0;
-  if (n > kMax) n = kMax;
+bool replaceAll(const Alarm* list, int n, uint32_t rev) {
+  if (n < 0 || n > kMax || rev < revision()) return false;
+  if (!dirty() && rev == revision() && rev != 0) return true;
   s_n = n;
-  for (int i = 0; i < n; i++) setAlarm(s_a[i], list[i].hour % 24, list[i].min % 60,
-                                      list[i].mask, list[i].on, list[i].label);
-  save();
-  Serial.printf("[alm] replaced by cloud: %d alarm(s)\n", s_n);
+  for (int i = 0; i < n; ++i) s_a[i] = list[i];
+  return persist(rev, false);
 }
 
 bool anyOn() {
@@ -77,11 +120,8 @@ bool anyOn() {
   return false;
 }
 
-void save() {
-  prefs.begin("alm", false);
-  prefs.putInt("n", s_n);
-  prefs.putBytes("list", s_a, sizeof(Alarm) * (size_t)s_n);
-  prefs.end();
+bool save() {
+  return persist(revision(), true);
 }
 
 const char* repeatText(uint8_t mask, char* buf, int n) {
@@ -102,10 +142,10 @@ bool next(int nowHour, int nowMin, int year, int mon, int day, int wday, Alarm& 
     if (!a.on) continue;
     int t = a.hour * 60 + a.min;
     int bestDelta = -1;
-    for (int d = 0; d < 8; d++) {
+    for (int d = 0; d < 16; d++) {
       int wd = (wday + d) % 7;              // 0 = Sunday
       int bit = (wd + 6) % 7;               // mask bit 0 = Monday
-      if (a.mask != 0 && !(a.mask & (1 << bit))) continue;
+      if (a.mask != 0 && a.mask != 0x1F && !(a.mask & (1 << bit))) continue;
 
       struct tm cd = {};
       cd.tm_year = year - 1900; cd.tm_mon = mon - 1; cd.tm_mday = day + d; cd.tm_hour = 12;

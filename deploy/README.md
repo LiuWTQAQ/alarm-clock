@@ -38,6 +38,7 @@ python3 -m venv /opt/alarm/venv
 /opt/alarm/venv/bin/pip install -q --upgrade pip
 /opt/alarm/venv/bin/pip install -r server/requirements.txt
 
+# 先创建仅 root 可读的 /etc/alarm.env，填入 ALARM_PASS 和 MQTT_URL，详见第七节。
 # systemd
 cp deploy/alarm.service /etc/systemd/system/alarm.service
 systemctl daemon-reload
@@ -74,6 +75,11 @@ cd ~/alarm-clock && git pull && ./deploy/deploy.sh
 |---|---|---|
 | 80 / 443 | 宝塔 nginx | 已开 |
 | 8001 | FastAPI | 否（127.0.0.1） |
-| 1883 | 当前 MQTT 原型，明文 | 私网联调，仅允许受信客户端和后端访问 |
+| 1883 | 同机 FastAPI 连接 Mosquitto | 仅回环接口 |
+| 8883 | 设备通过 TLS 连接 Mosquitto | 按需限制来源 |
 
-固件当前使用普通 TCP 连接 MQTT。`install_mosquitto.sh` 是原型部署脚本，会监听所有网卡并尝试放行 1883。联调时应配置私网监听地址与访问范围，保持云防火墙的公网入口关闭。公网设备连接需要先实现证书校验和 TLS，再配置独立的加密监听入口。
+服务从权限为 0600 的 /etc/alarm.env 读取 ALARM_PASS（至少 12 个字符）和 MQTT_URL。首次启用前设置新的独立密码。修改密码并重启后，该账号旧会话会失效。ALARM_USER 指定登录账号。模拟器通过环境变量读取相同的登录设置，生产模式关闭模拟器接口。
+
+先备份现有 broker 配置和账号文件。安装脚本会替换这两个文件。设置 MQ_USER、MQ_PASS、MQ_CERT（完整证书链路径）和 MQ_KEY（私钥路径），确保 mosquitto 用户有读取权限。关闭公网 1883。后端同机连接使用 mqtt://用户名:密码@127.0.0.1:1883，异机连接使用 mqtts://用户名:密码@域名:8883。用户名和密码中的 URL 保留字符须百分号编码。
+
+固件使用 ISRG Root X1 作为信任锚，MQTT_HOST 应与证书域名一致。先更新后端和 broker，再接入设备。若 TLS 或校时失败，设备保持本地运行并重试。固件与服务端的版本同步需要两端同时升级。

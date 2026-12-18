@@ -1,4 +1,5 @@
 #pragma once
+#define FW_VERSION "0.3.3"
 // ---- 天气 ----
 #define CITY_NAME "北京"
 #define CITY_LAT  39.9042f

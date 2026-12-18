@@ -6,6 +6,8 @@
 #include <ArduinoJson.h>
 #include "config.h"
 #include "settings.h"
+#include "trust.h"
+#include "net_time.h"
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
@@ -67,7 +69,7 @@ const char* codeToText(int code) {
 
 bool httpGetJson(const char* url, JsonDocument& doc) {
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(kRootCA);
   HTTPClient http;
   if (!http.begin(client, url)) { Serial.println("[wx] begin failed"); return false; }
   http.setTimeout(8000);
@@ -212,7 +214,7 @@ void loop() {
     }
   }
 
-  if (s_pending || WiFi.status() != WL_CONNECTED || (int32_t)(millis() - s_next) < 0) return;
+  if (s_pending || !net_time::timeOk() || WiFi.status() != WL_CONNECTED || (int32_t)(millis() - s_next) < 0) return;
   Request request{settings::lat(), settings::lon(), s_generation};
   s_pending = xQueueSend(s_requests, &request, 0) == pdPASS;
 }

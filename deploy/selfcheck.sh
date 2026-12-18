@@ -74,7 +74,7 @@ print(p.hostname or "127.0.0.1", p.port or 1883, p.username or "", p.password or
         -t 'alarm/selfcheck' -m 'ping' -q 1 2>/dev/null; then
     pass "用 ${MQUSER:-匿名} 连 $HOST:$PORT 发布成功"
   else
-    fail "连 $HOST:$PORT 失败（密码错？控制台没放行 1883？）"
+    fail "连 $HOST:$PORT 失败（检查本机认证和监听设置）"
   fi
 else
   warn "跳过（没装 mosquitto 客户端，或没配 MQTT_URL）"

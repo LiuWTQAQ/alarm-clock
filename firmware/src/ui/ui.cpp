@@ -18,12 +18,12 @@ namespace {
 
 TFT_eSPI tft;
 
-const uint16_t C_BG     = TFT_BLACK;
+const uint16_t C_BG     = 0x0863;
 const uint16_t C_TEXT   = 0xFFFF;
-const uint16_t C_DIM    = 0x8C71;
-const uint16_t C_ACCENT = 0x07FF;
+const uint16_t C_DIM    = 0xAD99;
+const uint16_t C_ACCENT = 0x7EDF;
 const uint16_t C_WARM   = 0xFD20;
-const uint16_t C_CARD   = 0x18E3;
+const uint16_t C_CARD   = 0x2149;
 const uint16_t C_LINE   = 0x3186;
 const uint16_t C_SNOW   = 0xBDF7;
 const uint16_t C_OK     = 0x07E0;
@@ -112,7 +112,6 @@ const char* s_cond = "获取中";
 char     s_date[32] = "---";
 char     s_city[16] = "北京";
 bool     s_wifi = false;
-int      s_rssi = 0;
 char     s_ssid[33] = "";
 int      s_aqi = -1;
 const char* s_aqiText = "";
@@ -157,7 +156,8 @@ inline uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t a) {
   return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-void cnDrawTo(TFT_eSPI& dst, const CnFont& f, const char* s, int x, int yTop,
+template <typename Display>
+void cnDrawTo(Display& dst, const CnFont& f, const char* s, int x, int yTop,
               uint16_t color, uint16_t base) {
   const char* p = s;
   int pen = x;
@@ -418,9 +418,10 @@ void drawTopLine() {
   tft.drawFastHLine(0, 22, 320, C_LINE);
 }
 
-void drawHeader() {
-  tft.fillRect(0, 0, 320, 22, C_BG);
-  textS(cn18, s_date, 10, 1, C_DIM);
+template <typename Display>
+void renderHeader(Display& surface) {
+  surface.fillRect(0, 0, 320, 22, C_BG);
+  cnDrawTo(surface, cn18, s_date, 10, 1, C_DIM, C_BG);
 
   // SSID, right-aligned just left of the signal bars
   if (s_ssid[0]) {
@@ -428,26 +429,45 @@ void drawHeader() {
     char cut[34];
     snprintf(cut, sizeof(cut), "%s", s_ssid);
     int w = cnWidth(cn15, cut);
-    while (w > kMax && strlen(cut) > 1) {
-      cut[strlen(cut) - 1] = 0;
+    while (w > kMax && *cut) {
+      size_t end = strlen(cut) - 1;
+      while (end && (static_cast<unsigned char>(cut[end]) & 0xc0) == 0x80) --end;
+      cut[end] = 0;
       w = cnWidth(cn15, cut);
     }
-    strncat(cut, w > kMax ? "…" : "", sizeof(cut) - strlen(cut) - 1);
-    textS(cn15, cut, kRight - cnWidth(cn15, cut), 3, s_wifi ? C_TEXT : C_DIM);
+      cnDrawTo(surface, cn15, cut, kRight - w, 3, s_wifi ? C_TEXT : C_DIM, C_BG);
   }
 
   int x = 226;
   for (int i = 0; i < 4; i++) {
     int h = 3 + i * 2;
-    bool on = s_wifi && (s_rssi > -40 - i * 12);
-    tft.fillRect(x + i * 4, 18 - h, 3, h, on ? C_ACCENT : C_LINE);
+    bool on = i < s_bars;
+    surface.fillRect(x + i * 4, 18 - h, 3, h, on ? C_ACCENT : C_LINE);
   }
   bool anyOn = false;
   for (int i = 0; i < alarms::count(); i++) if (alarms::at(i)->on) anyOn = true;
   const char* st = settings::lang() ? (anyOn ? "Alarm on" : "Alarm off")
                                     : (anyOn ? "闹钟已开" : "闹钟已关");
-  textS(cn15, st, 314 - cnWidth(cn15, st), 3, anyOn ? C_WARM : C_DIM);
-  tft.drawFastHLine(0, 22, 320, C_LINE);
+  cnDrawTo(surface, cn15, st, 314 - cnWidth(cn15, st), 3, anyOn ? C_WARM : C_DIM, C_BG);
+  surface.drawFastHLine(0, 22, 320, C_LINE);
+}
+
+void drawHeader() {
+  static TFT_eSprite header(&tft);
+  static const bool buffered = header.createSprite(320, 23) != nullptr;
+  if (buffered) {
+    renderHeader(header);
+    header.pushSprite(0, 0);
+  } else {
+    renderHeader(tft);
+  }
+}
+
+void glassCard(int x, int y, int w, int h, int radius) {
+  tft.fillRoundRect(x, y, w, h, radius, C_CARD);
+  tft.drawRoundRect(x, y, w, h, radius, 0x4B52);
+  tft.drawFastHLine(x + radius + 2, y + 1, w - 2 * (radius + 2), 0x638F);
+  tft.drawFastHLine(x + radius, y + h - 2, w - 2 * radius, 0x1928);
 }
 
 void drawClock() {
@@ -479,13 +499,13 @@ void drawClock() {
 }
 
 void drawBar() {
-  tft.fillRect(10, 84, 300, 3, C_LINE);
-  int w = s_timeOk ? (s_s * 300) / 59 : 0;
-  if (w) tft.fillRect(10, 84, w, 3, C_ACCENT);
+  const int width = s_timeOk ? (s_s * 300) / 59 : 0;
+  tft.fillRect(10 + width, 84, 300 - width, 3, C_LINE);
+  if (width) tft.fillRect(10, 84, width, 3, C_ACCENT);
 }
 
 void drawWeatherCard() {
-  tft.fillRoundRect(8, 90, 150, 74, 8, C_CARD);
+  glassCard(8, 90, 150, 74, 8);
   drawWeatherIcon(30, 120, kindOf(s_cond), 11);
 
   cnDraw(cn15, s_city, 60, 93, C_DIM, C_CARD);
@@ -514,7 +534,7 @@ void drawWeatherCard() {
 }
 
 void drawAlarmCard() {
-  tft.fillRoundRect(166, 90, 146, 74, 8, C_CARD);
+  glassCard(166, 90, 146, 74, 8);
   bellIcon(186, 121, 11, C_WARM);
   cnDraw(cn15, T(S_NEXT_ALARM), 206, 92, C_DIM, C_CARD);
 
@@ -556,11 +576,11 @@ void homeIcon(int x, int y, int kind) {
 }
 
 void drawTiles() {
-  tft.fillRoundRect(8, 170, 148, 34, 6, C_CARD);
+  glassCard(8, 170, 148, 34, 6);
   homeIcon(24, 187, 0);
   cnDraw(cn15, T(S_DEVICES), 40, 177, C_TEXT, C_CARD);
 
-  tft.fillRoundRect(164, 170, 148, 34, 6, C_CARD);
+  glassCard(164, 170, 148, 34, 6);
   homeIcon(180, 187, 1);
   cnDraw(cn15, T(S_SETTINGS), 196, 177, C_TEXT, C_CARD);
 }
@@ -971,10 +991,18 @@ void tick(const struct tm& t) {
 
 void setWifi(bool up, int rssi, const char* ssid) {
   const char* want = ssid ? ssid : "";
-  if (up == s_wifi && rssi == s_rssi && s_bars >= 0 && !strcmp(want, s_ssid)) return;
-  s_wifi = up; s_rssi = rssi;
+  int bars = 0;
+  if (up) {
+    for (int i = 0; i < 4; ++i) {
+      const int threshold = -40 - i * 12;
+      const bool lit = up == s_wifi && i < s_bars;
+      if (rssi > threshold + (lit ? -3 : 3)) ++bars;
+    }
+  }
+  if (up == s_wifi && bars == s_bars && !strcmp(want, s_ssid)) return;
+  s_wifi = up;
+  s_bars = bars;
   snprintf(s_ssid, sizeof(s_ssid), "%s", want);
-  s_bars = 1;
   if (s_page == P_HOME) drawHeader();
 }
 

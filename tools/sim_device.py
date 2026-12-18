@@ -9,7 +9,7 @@ import argparse, http.cookiejar, json, os, time, urllib.error, urllib.request
 
 DEV = "a943f8"
 USER = os.environ.get("ALARM_USER", "LiuWT")
-PASS = os.environ.get("ALARM_PASS", "L0219")
+PASS = os.environ["ALARM_PASS"]
 
 _jar = http.cookiejar.CookieJar()
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
@@ -55,7 +55,7 @@ class Device:
     def push(self):
         now = time.localtime()
         payload = {
-            "ts": int(time.time()), "rev": self.rev, "fw": "sim-0.1",
+            "ts": int(time.time()), "rev": self.rev, "dirty": False, "fw": "sim-0.3",
             "alarm": {"on": True, "ringing": False},
             "alarms": self.alarms,
             "light": self.light, "ac": self.ac,
@@ -94,7 +94,6 @@ class Device:
                 ok, err = False, "no_ssid"
             else:
                 self.ssid = new
-                self.rev += 1
                 print(f"  <- wifi.set ssid={new}")
         elif op == "time.sync":
             pass

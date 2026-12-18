@@ -3,7 +3,9 @@
 
 namespace net_time {
 void begin();                 // non-blocking: starts Wi-Fi + SNTP
+void pauseWifiForTest();
 void loop();                  // call from loop(), ~free
+int disconnectReason();
 bool connected();             // Wi-Fi up
 bool timeOk();                // system time is valid, including after Wi-Fi loss
 int  rssi();                  // dBm, 0 when not connected

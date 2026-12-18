@@ -7,7 +7,7 @@
 
 The project integrates a smart alarm clock and a room-control gateway on an ESP32-S3, with a hardware budget of **CNY 300**. Users configure alarms from a mobile H5 client. The design aims to ring locally during network outages, switch a 12 V lamp through a relay, and control an air conditioner over infrared.
 
-**Current status**: the display UI, NVS alarm storage, H5 editor and cloud MQTT prototype are in place. Weather requests and MQTT I/O run in background tasks, and the firmware builds successfully. Due-time ringing, revision reconciliation and hardware fault testing are pending.
+**Current status**: the display UI, NVS alarm storage, H5 editor and cloud MQTT prototype are in place. Weather requests and MQTT I/O run in background tasks, and the firmware builds successfully. Revision reconciliation is implemented. Hardware fault tests and due-time ringing are pending.
 
 ## Scoping objectives and progress
 
@@ -15,8 +15,8 @@ The project integrates a smart alarm clock and a room-control gateway on an ESP3
 |---|---|---|
 | A · Fault behaviour | By week 22, run a 24-hour network outage and a power-failure test covering the client, cloud and device | Firmware distinguishes Wi-Fi loss while powered from an offline cold boot. Fault testing is pending |
 | B · Hardware and cost | By week 8, build the ESP32-S3, display, audio, button, infrared, relay and power platform within CNY 300 | Display and relay-control code are in place. Audio, button and infrared integration and actual cost verification are pending |
-| C · Local alarms and sync | By week 16, mirror the schedule in NVS, reconcile revisions and verify recovery from repeated power cuts over seven consecutive days | NVS storage and the next-alarm preview are implemented. Due-time triggering, sound output and reconnect reconciliation are pending |
-| D · Cloud and H5 | Deploy on a 2 GB server with a mobile H5 client by week 19. By week 26, verify p95 command latency below 2 seconds over a mobile network and at least 99% availability over seven days | Nginx configuration, FastAPI, SQLite, a Mosquitto setup script and the H5 client are in the repository. Public MQTT TLS and performance validation are pending |
+| C · Local alarms and sync | By week 16, mirror the schedule in NVS, reconcile revisions and verify recovery from repeated power cuts over seven consecutive days | NVS storage and the next-alarm preview are implemented. Reconciliation is ready for integration testing. Triggering and audio are pending |
+| D · Cloud and H5 | Deploy on a 2 GB server with a mobile H5 client by week 19. By week 26, verify p95 command latency below 2 seconds over a mobile network and at least 99% availability over seven days | Nginx configuration, FastAPI, SQLite, a Mosquitto setup script and the H5 client are in the repository. MQTT TLS deployment and performance validation are pending |
 | E · Air-conditioner infrared | By week 26, use an open-source IR library to control mode, temperature, fan speed and swing on at least three of four lab brands | Commands and UI state are in place. Physical IR transmission and model-specific validation are pending |
 | F · System evaluation | By week 30, measure latency, timekeeping error, network-loss behaviour, gesture recognition, IR range, relay endurance and standby power | Network and power-loss checks are documented. Measurements and the evaluation report are pending |
 
@@ -27,7 +27,7 @@ Availability is the share of minute-spaced test commands acknowledged by the dev
 ```
 Mobile H5 ──HTTPS/REST──> Nginx ──> FastAPI ──> SQLite
                                      │
-                                     └──MQTT (priv. LAN)──> Mosquitto
+                                     └──MQTT/TLS──> Mosquitto
                                                            │
                                                ┌───────────┴───────────┐
                                                │      ESP32-S3         │
@@ -40,7 +40,7 @@ Mobile H5 ──HTTPS/REST──> Nginx ──> FastAPI ──> SQLite
 
 Design principles:
 
-1. The cloud stores the schedule and sends a complete copy to device NVS. The payload carries a revision field. Reconciliation after reconnect is pending.
+1. The cloud stores the schedule and sends a complete copy to device NVS. The payload carries a revision field. Revision reconciliation runs on reconnect.
 2. Weather HTTP and MQTT run in worker tasks. Queues hand off data to the main loop, which owns the clock display, alarm data, UI and peripherals.
 3. **Single source of truth**: pins live in `include/pins.h`, the protocol in `docs/protocol.md`, wiring in `docs/hardware.md`.
 
@@ -139,7 +139,7 @@ pio run -t upload
 pio device monitor
 ```
 
-Skip the copy if `secrets.h` already exists. Enter the 2.4 GHz Wi-Fi settings. MQTT defaults to disabled. To test MQTT, enter a Mosquitto address on a trusted private network. The firmware currently uses plaintext MQTT. See the [deployment notes](deploy/README.md#七端口).
+Skip the copy if `secrets.h` already exists. Enter the 2.4 GHz Wi-Fi settings. MQTT defaults to disabled. Use a broker hostname with a trusted certificate on port 8883. Use native USB and send v for diagnostics. Set WEB_PASSWORD to enable the local configuration page for admin. See the [deployment notes](deploy/README.md#七端口).
 
 PlatformIO automatically detects a serial port. When several devices are connected, use `pio device list`, then specify a port with `pio run -t upload --upload-port <port>` or `pio device monitor --port <port>`. The monitor runs at 115200 baud. Hold BOOT and retry if the board fails to enter upload mode.
 
@@ -156,12 +156,12 @@ The project uses `espressif32@6.5.0`, the custom `esp32-s3-n16r8` board definiti
 
 ## Protocol
 
-The web client uses HTTPS/REST and the device prototype uses MQTT within a trusted private network. Topics use the prefix `alarm/<device_id>/`, followed by `cmd`, `ack`, `state` or `online`. The server sends a complete schedule with `alarm.sync`. See the [protocol notes](docs/protocol.md) for message fields and planned behaviour.
+The web client uses HTTPS/REST and the device uses MQTT over TLS. Topics use the prefix `alarm/<device_id>/`, followed by `cmd`, `ack`, `state` or `online`. The server sends a complete schedule with `alarm.sync`. See the [protocol notes](docs/protocol.md) for message fields and planned behaviour.
 
 ## Next steps
 
 1. Trigger a fixed ringtone when an alarm is due, stop it with one button press, and measure when it actually sounds with the network disconnected.
-2. Acknowledge NVS writes and reconcile revisions on reconnect. Test offline edits, stale reports, deletion and power-loss recovery.
+2. Verify NVS acknowledgements and revision reconciliation on reconnect. Test offline edits, stale reports, deletion and power-loss recovery.
 3. Verify mode, temperature, fan speed and swing on one air conditioner, then extend coverage to the target number of brands.
 4. Collect mobile-network latency, seven-day availability and the remaining evaluation data for the dissertation.
 

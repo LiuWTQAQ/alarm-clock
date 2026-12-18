@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# 在腾讯云服务器上安装并配置 Mosquitto（0.0.0.0:1883 + 账号密码）
-# 用法：MQ_PASS='YourPassword' bash deploy/install_mosquitto.sh
+# 在腾讯云服务器上安装并配置 Mosquitto（127.0.0.1:1883 + TLS 8883 + 账号密码）
+# 用法：设置 MQ_PASS、MQ_CERT、MQ_KEY 后运行 bash deploy/install_mosquitto.sh
 set -euo pipefail
+: "${MQ_CERT:?Set MQ_CERT to the full certificate chain}"
+: "${MQ_KEY:?Set MQ_KEY to the private key}"
+test -r "$MQ_CERT" && test -r "$MQ_KEY" || exit 1
 
 MQ_USER="${MQ_USER:-alarm}"
 MQ_PASS="${MQ_PASS:?请先设置 MQ_PASS，例如：MQ_PASS='xxxx' bash deploy/install_mosquitto.sh}"
@@ -41,7 +44,11 @@ cat >"$UNIT_CONF" <<EOF
 # root 启动后降权到 mosquitto，密码文件 640 root:mosquitto 才能读到
 user mosquitto
 per_listener_settings false
-listener 1883 0.0.0.0
+listener 1883 127.0.0.1
+listener 8883 0.0.0.0
+certfile $MQ_CERT
+keyfile $MQ_KEY
+tls_version tlsv1.2
 allow_anonymous false
 password_file /etc/mosquitto/passwd
 max_keepalive 120
@@ -61,14 +68,8 @@ sleep 1
 chown root:mosquitto /etc/mosquitto/passwd 2>/dev/null || true
 chmod 640 /etc/mosquitto/passwd 2>/dev/null || true
 
-echo "==> 5/6 放行本机防火墙（腾讯云控制台仍需手动放行 1883）"
-if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port=1883/tcp >/dev/null
-  firewall-cmd --reload >/dev/null
-  echo "    firewalld 已放行 1883/tcp"
-else
-  echo "    firewalld 未启用，跳过"
-fi
+echo "==> 5/6 确认 TLS 监听"
+ss -lnt | grep -q ':8883 '
 
 echo "==> 6/6 自检"
 if ! systemctl is-active --quiet mosquitto; then
@@ -94,8 +95,8 @@ if command -v mosquitto_pub >/dev/null 2>&1; then
 fi
 
 echo
-echo "完成。接下来在 /etc/systemd/system/alarm.service 里设置："
-echo "  Environment=MQTT_URL=mqtt://${MQ_USER}:<同样的密码>@127.0.0.1:1883"
+echo "完成。接下来在 /etc/alarm.env 里设置："
+echo "  MQTT_URL=mqtt://${MQ_USER}:<同样的密码>@127.0.0.1:1883"
 echo "然后 systemctl daemon-reload && systemctl restart alarm"
 echo
-echo "别忘了在腾讯云控制台 → 防火墙，放行 TCP 1883。"
+echo "别忘了在腾讯云控制台 → 防火墙，只允许受信设备访问 TCP 8883，关闭公网 1883。"
